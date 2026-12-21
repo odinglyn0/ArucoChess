@@ -132,7 +132,7 @@ static Point2f centre(const Points &points) {
         int tag = ids[candidate];
         Mat crop;
         Points target = {{0,0},{255,0},{255,255},{0,255}};
-        warpPerspective(gray, crop, getPerspectiveTransform(corners[candidate], target), Size(256,256));
+        warpPerspective(gray, crop, getPerspectiveTransform(corners[candidate], target), cv::Size(256,256));
         Dictionary dict = familyFor(family);
         const uchar *raw = dict.bytesList.ptr<uchar>(tag);
         NSMutableArray *bytes = [NSMutableArray array];
