@@ -135,6 +135,19 @@ final class BoardTests: XCTestCase {
     XCTAssertEqual(planner.next(tags: [tag], hints: [], now: 3, hold: 0.45)?.1, "tag #9")
   }
 
+  func testBlankFeedPersistsWithoutLosingCornerSelection() throws {
+    let database = try Database(path: ":memory:")
+    let board = try Board(database)
+    try board.command(["type": "mode", "mode": "calibrate"])
+    try board.command(["type": "corner", "index": 3])
+    try board.setVideo(false)
+    XCTAssertFalse(try Board(database).library.settings.video)
+    XCTAssertEqual(board.scan.index, 3)
+    try board.setVideo(true)
+    XCTAssertTrue(try Board(database).library.settings.video)
+    XCTAssertEqual(board.scan.index, 3)
+  }
+
   func testGuidedCorners() throws {
     var scan = CornerScan()
     let library = Library()

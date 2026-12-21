@@ -635,9 +635,15 @@ pre {
   border: none;
   border-bottom: 1px solid var(--line);
 }
+.screen.blank {
+  background: black;
+}
 .choice {
+  border: 0;
+  margin: 14px 0 0;
+  min-width: 0;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   border-radius: 10px;
   background: var(--bg);
   padding: 4px;
@@ -710,4 +716,10 @@ pre {
   font-weight: 550;
   padding: 10px 0;
   border-top: 1px solid var(--line);
+}
+
+@media (max-width: 460px) {
+  .choice {
+    grid-template-columns: repeat(2, 1fr);
+  }
 }

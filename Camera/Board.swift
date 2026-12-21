@@ -240,6 +240,14 @@ final class Board {
     count = 0
   }
 
+  func setVideo(_ enabled: Bool) throws {
+    guard library.settings.video != enabled else { return }
+    var next = library
+    next.settings.video = enabled
+    try db.write(next)
+    library = next
+  }
+
   func command(_ cmd: [String: Any]) throws {
     var next = library
     let config = library.settings

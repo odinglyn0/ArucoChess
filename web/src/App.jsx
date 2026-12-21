@@ -362,44 +362,10 @@ function LightSlider({
 }
 
 function CameraSettings({ report, frame, command, busy }) {
-  const { lighting, feed } = report;
-  const [target, setTarget] = useState(null);
-  useEffect(() => {
-    if (feed === target || report.error) setTarget(null);
-  }, [feed, target, report.error]);
+  const { lighting } = report;
   if (!lighting) return null;
   return (
     <fieldset className="camera-controls" disabled={busy}>
-      <div className="choice">
-        {Object.entries({
-          redacted: "Tags only",
-          mono: "Grayscale",
-          colour: "Colour",
-        }).map(([id, title]) => (
-          <button
-            key={id}
-            aria-pressed={feed === id}
-            onClick={async () => {
-              if (feed !== id) {
-                setTarget(id);
-                if (!(await command({ type: "feed", feed: id })))
-                  setTarget(null);
-              }
-            }}
-          >
-            {title}
-          </button>
-        ))}
-      </div>
-      <small>
-        {target && target !== feed
-          ? "Waiting for iPhone…"
-          : feed === "redacted"
-            ? report.mode === "preview"
-              ? "Detection is paused. Tags only stays black in Camera only mode."
-              : "Only decoded tag pixels leave the iPhone. The background stays black."
-            : "The entire camera view is being sent."}
-      </small>
       <div className="fields">
         <LightSlider
           label="Torch"
@@ -448,6 +414,12 @@ function CameraSettings({ report, frame, command, busy }) {
 }
 
 function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
+  const { feed } = report;
+  const [target, setTarget] = useState(null);
+  useEffect(() => {
+    if (feed === target || report.error) setTarget(null);
+  }, [feed, target, report.error]);
+  const blank = feed === "blank" || target === "blank";
   const [w, h] = frame?.resolution || [16, 9];
   const matched = !report.feed || frame?.feed === report.feed;
   const masked = report.feed === "redacted";
@@ -457,66 +429,125 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
         <h3>
           <Camera /> Camera feed
         </h3>
-        <button className="text" onClick={() => setOverlay(!overlay)}>
+        <button
+          disabled={blank}
+          className="text"
+          onClick={() => setOverlay(!overlay)}
+        >
           <Crosshair />
           {overlay ? "Hide" : "Show"} overlay
         </button>
       </div>
-      <div className="screen" style={{ aspectRatio: w / h }}>
-        {image && matched ? (
-          <img alt="iPhone live camera" src={image} />
-        ) : (
-          <span>{frame ? "Telemetry only" : "Waiting for frames"}</span>
-        )}
-        {overlay && frame && matched && (
-          <svg viewBox={`0 0 ${w} ${h}`}>
-            {frame.calibration?.index != null && (
-              <rect x={w * 0.28} y={h * 0.28} width={w * 0.44} height={h * 0.44}
-                fill="none" stroke="white" strokeOpacity=".7" strokeDasharray="12 10" strokeWidth="3" />
+      <fieldset
+        className="choice"
+        aria-label="Camera feed mode"
+        disabled={busy || !!target}
+      >
+        {Object.entries({
+          blank: "Blank",
+          redacted: "Tags only",
+          mono: "Grayscale",
+          colour: "Colour",
+        }).map(([id, title]) => (
+          <button
+            key={id}
+            aria-pressed={feed === id}
+            onClick={async () => {
+              if (feed !== id) {
+                setTarget(id);
+                if (!(await command({ type: "feed", feed: id })))
+                  setTarget(null);
+              }
+            }}
+          >
+            {title}
+          </button>
+        ))}
+      </fieldset>
+      <small role="status">
+        {target && target !== feed
+          ? "Waiting for iPhone…"
+          : feed === "blank"
+            ? "Video off · telemetry continues without camera images."
+            : feed === "redacted"
+              ? report.mode === "preview"
+                ? "Detection is paused. Tags only stays black in Camera only mode."
+                : frame?.tags?.some((tag) => !tag.held)
+                  ? "Only detected tags are visible."
+                  : "No tags in view · choose Grayscale or Colour to see the whole scene."
+              : "The entire camera view is being sent."}
+      </small>
+      <div
+        className={"screen" + (blank ? " blank" : "")}
+        style={{ aspectRatio: w / h }}
+      >
+        {!blank && (
+          <>
+            {image && matched ? (
+              <img alt="iPhone live camera" src={image} />
+            ) : (
+              <span>{frame ? "Telemetry only" : "Waiting for frames"}</span>
             )}
-            {frame.grid?.map((line, i) => (
-              <path
-                key={i}
-                d={`M${line[0]}L${line[1]} M${line[2]}L${line[3]}`}
-                stroke="#bdfa78"
-                strokeOpacity=".7"
-                strokeWidth="2"
-              />
-            ))}
-            {frame.tags?.map(
-              ({ id, corners, anchor, duplicate, square, held }, i) => {
-                if (held && masked) return null;
-                const color = duplicate
-                  ? "#ff7575"
-                  : anchor
-                    ? "#ffce67"
-                    : "#adfb87";
-                return (
-                  <g key={i}>
-                    <polygon
-                      points={corners.map((p) => p.join(",")).join(" ")}
-                      fill={color}
-                      fillOpacity={masked || held ? 0 : 0.15}
-                      strokeDasharray={held ? "8 6" : undefined}
-                      stroke={masked ? "none" : color}
-                      strokeWidth="4"
-                    />
-                    <text
-                      x={corners[0][0]}
-                      y={corners[0][1] - 8}
-                      fill={color}
-                      fontSize={w / 48}
-                      stroke="black"
-                      strokeWidth="4"
-                      paintOrder="stroke"
-                    >
-                      #{id} {square}
-                    </text>
-                  </g>
-                );
-              },
+            {overlay && frame && matched && (
+              <svg viewBox={`0 0 ${w} ${h}`}>
+                {frame.calibration?.index != null && (
+                  <rect
+                    x={w * 0.28}
+                    y={h * 0.28}
+                    width={w * 0.44}
+                    height={h * 0.44}
+                    fill="none"
+                    stroke="white"
+                    strokeOpacity=".7"
+                    strokeDasharray="12 10"
+                    strokeWidth="3"
+                  />
+                )}
+                {frame.grid?.map((line, i) => (
+                  <path
+                    key={i}
+                    d={`M${line[0]}L${line[1]} M${line[2]}L${line[3]}`}
+                    stroke="#bdfa78"
+                    strokeOpacity=".7"
+                    strokeWidth="2"
+                  />
+                ))}
+                {frame.tags?.map(
+                  ({ id, corners, anchor, duplicate, square, held }, i) => {
+                    if (held && masked) return null;
+                    const color = duplicate
+                      ? "#ff7575"
+                      : anchor
+                        ? "#ffce67"
+                        : "#adfb87";
+                    return (
+                      <g key={i}>
+                        <polygon
+                          points={corners.map((p) => p.join(",")).join(" ")}
+                          fill={color}
+                          fillOpacity={masked || held ? 0 : 0.15}
+                          strokeDasharray={held ? "8 6" : undefined}
+                          stroke={masked ? "none" : color}
+                          strokeWidth="4"
+                        />
+                        <text
+                          x={corners[0][0]}
+                          y={corners[0][1] - 8}
+                          fill={color}
+                          fontSize={w / 48}
+                          stroke="black"
+                          strokeWidth="4"
+                          paintOrder="stroke"
+                        >
+                          #{id} {square}
+                        </text>
+                      </g>
+                    );
+                  },
+                )}
+              </svg>
             )}
-          </svg>
+          </>
         )}
       </div>
       <CameraSettings {...{ report, frame, command, busy }} />
@@ -614,14 +645,33 @@ function GuidedCorners({ scan, command, settings }) {
         <h3>Calibrate board</h3>
         <span className="badge">{count} / 4 scanned</span>
       </div>
-      <p>From White’s side, select Top left. Centre one tag at a time and move on at each beep.</p>
+      <p>
+        From White’s side, select Top left. Centre one tag at a time and move on
+        at each beep.
+      </p>
       <div className="corner-grid">
         {[0, 1, 3, 2].map((index) => {
           const id = scan?.ids[index];
           return (
-            <button type="button" key={index} aria-pressed={active === index}
-              onClick={() => command({ type: "corner", index })}>
-              <span>{cornerNames[index]}<small>{names[index]} · {id != null ? "#" + id : active === index ? "Scanning" : count ? "Waiting" : "#" + settings.anchors[index]}</small></span>
+            <button
+              type="button"
+              key={index}
+              aria-pressed={active === index}
+              onClick={() => command({ type: "corner", index })}
+            >
+              <span>
+                {cornerNames[index]}
+                <small>
+                  {names[index]} ·{" "}
+                  {id != null
+                    ? "#" + id
+                    : active === index
+                      ? "Scanning"
+                      : count
+                        ? "Waiting"
+                        : "#" + settings.anchors[index]}
+                </small>
+              </span>
               {id != null ? <Check /> : active === index ? <Crosshair /> : null}
             </button>
           );
@@ -633,18 +683,39 @@ function GuidedCorners({ scan, command, settings }) {
       </div>
       {active != null && (
         <>
-          <button type="button" className="primary full" disabled={scan.candidate == null}
-            onClick={() => command({ type: "done", id: scan.candidate, step: scan.step })}>
-            Done{scan.candidate != null ? " · #" + scan.candidate : ""} <Check />
+          <button
+            type="button"
+            className="primary full"
+            disabled={scan.candidate == null}
+            onClick={() =>
+              command({ type: "done", id: scan.candidate, step: scan.step })
+            }
+          >
+            Done{scan.candidate != null ? " · #" + scan.candidate : ""}{" "}
+            <Check />
           </button>
           <div className="row">
-            <small>{settings.sound === false ? "Sound off · auto-advance on" : "Auto-advance on"}</small>
-            <button type="button" className="text" onClick={() => command({ type: "mode", mode: "calibrate" })}>Cancel</button>
+            <small>
+              {settings.sound === false
+                ? "Sound off · auto-advance on"
+                : "Auto-advance on"}
+            </small>
+            <button
+              type="button"
+              className="text"
+              onClick={() => command({ type: "mode", mode: "calibrate" })}
+            >
+              Cancel
+            </button>
           </div>
         </>
       )}
       {scan?.complete && (
-        <button type="button" className="primary full" onClick={() => command({ type: "mode", mode: "track" })}>
+        <button
+          type="button"
+          className="primary full"
+          onClick={() => command({ type: "mode", mode: "track" })}
+        >
           Live board <ArrowRight />
         </button>
       )}
@@ -698,64 +769,68 @@ function Controls({ settings, command, frame, calibration = false, scan }) {
       {calibration ? (
         <>
           <GuidedCorners {...{ scan, command, settings }} />
-          {scan?.index == null && <details className="manual-corners">
-          <summary>Set marker IDs manually</summary>
-          <p>
-            Assign any four unique tags from White’s perspective. The iPhone
-            measures the grid automatically.
-          </p>
-          <div className="fields">
-            {[0, 1, 3, 2].map((i) => {
-              const visible = tags.some(
-                (t) =>
-                  t.id === Number(draft.anchors[i]) && !t.held && !t.duplicate,
-              );
-              return (
-                <label key={names[i]}>
-                  {names[i]} ·{" "}
-                  {cornerNames[i]}{" "}
-                  {visible ? "· seen" : ""}
-                  <select
-                    value={draft.anchors[i]}
-                    onChange={(e) =>
-                      set({
-                        ...draft,
-                        anchors: draft.anchors.map((v, j) =>
-                          i === j ? Number(e.target.value) : v,
-                        ),
-                      })
-                    }
-                  >
-                    {Array.from({ length: 100 }, (_, id) => id)
-                      .sort(
-                        (a, b) =>
-                          Number(tags.some((t) => t.id === b)) -
-                          Number(tags.some((t) => t.id === a)),
-                      )
-                      .map((id) => (
-                        <option key={id} value={id}>
-                          #{id}
-                          {tags.some((t) => t.id === id && !t.held)
-                            ? " · in view"
-                            : ""}
-                        </option>
-                      ))}
-                  </select>
-                </label>
-              );
-            })}
-          </div>
-          <button
-            type="button"
-            className="text"
-            onClick={() =>
-              set({ ...draft, family: 4, anchors: [90, 91, 92, 93] })
-            }
-          >
-            Use printed set · 90–93
-          </button>
-          <button className="primary full">Apply on iPhone <Check /></button>
-          </details>}
+          {scan?.index == null && (
+            <details className="manual-corners">
+              <summary>Set marker IDs manually</summary>
+              <p>
+                Assign any four unique tags from White’s perspective. The iPhone
+                measures the grid automatically.
+              </p>
+              <div className="fields">
+                {[0, 1, 3, 2].map((i) => {
+                  const visible = tags.some(
+                    (t) =>
+                      t.id === Number(draft.anchors[i]) &&
+                      !t.held &&
+                      !t.duplicate,
+                  );
+                  return (
+                    <label key={names[i]}>
+                      {names[i]} · {cornerNames[i]} {visible ? "· seen" : ""}
+                      <select
+                        value={draft.anchors[i]}
+                        onChange={(e) =>
+                          set({
+                            ...draft,
+                            anchors: draft.anchors.map((v, j) =>
+                              i === j ? Number(e.target.value) : v,
+                            ),
+                          })
+                        }
+                      >
+                        {Array.from({ length: 100 }, (_, id) => id)
+                          .sort(
+                            (a, b) =>
+                              Number(tags.some((t) => t.id === b)) -
+                              Number(tags.some((t) => t.id === a)),
+                          )
+                          .map((id) => (
+                            <option key={id} value={id}>
+                              #{id}
+                              {tags.some((t) => t.id === id && !t.held)
+                                ? " · in view"
+                                : ""}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                className="text"
+                onClick={() =>
+                  set({ ...draft, family: 4, anchors: [90, 91, 92, 93] })
+                }
+              >
+                Use printed set · 90–93
+              </button>
+              <button className="primary full">
+                Apply on iPhone <Check />
+              </button>
+            </details>
+          )}
           <p>
             {frame?.fit?.source === "grid"
               ? "Grid measured · " +
@@ -797,14 +872,15 @@ function Controls({ settings, command, frame, calibration = false, scan }) {
             {number("mbps", "Target Mbps", 0.5, 100, 0.5)}
             {number("quality", "Max quality (%)", 15, 95)}
             {toggle("refine", "Refine corners")}
-            {toggle("video", "Stream video")}
             {toggle("sound", "Detection sounds")}
           </div>
         </>
       )}
-      {!calibration && <button className="primary full">
-        Apply on iPhone <Check />
-      </button>}
+      {!calibration && (
+        <button className="primary full">
+          Apply on iPhone <Check />
+        </button>
+      )}
     </form>
   );
 }
@@ -826,7 +902,8 @@ function Live({ status, frame, image, command, busy }) {
             className={mode === key && !panel ? "active" : ""}
             onClick={() => {
               setPanel(null);
-              if (key !== "calibrate" || mode !== key) command({ type: "mode", mode: key });
+              if (key !== "calibrate" || mode !== key)
+                command({ type: "mode", mode: key });
             }}
           >
             <Icon />
@@ -877,11 +954,22 @@ function Live({ status, frame, image, command, busy }) {
                 frame={frame}
                 command={command}
                 calibration={!panel}
-                scan={frame?.calibration && frame.seq >= (status.report.latest?.seq ?? 0)
-                  ? frame.calibration : status.report.calibration}
+                scan={
+                  frame?.calibration &&
+                  frame.seq >= (status.report.latest?.seq ?? 0)
+                    ? frame.calibration
+                    : status.report.calibration
+                }
               />
             ) : mode === "register" ? (
-              <Register {...{ snapshot, command, settings, library }} />
+              status.report.feed === "blank" ? (
+                <p>
+                  Choose Tags only, Grayscale or Colour to show the captured
+                  marker.
+                </p>
+              ) : (
+                <Register {...{ snapshot, command, settings, library }} />
+              )
             ) : (
               <>
                 <div className="row">

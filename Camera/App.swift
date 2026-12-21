@@ -470,10 +470,15 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     }
     link.received = { [weak self] command in
       if command["type"] as? String == "feed" {
-        guard let name = command["feed"] as? String, let mode = FeedMode(rawValue: name) else {
-          throw BoardError.invalid
+        guard let name = command["feed"] as? String else { throw BoardError.invalid }
+        if name == "blank" {
+          try self?.board?.setVideo(false)
+          self?.feed = .redacted
+        } else {
+          guard let mode = FeedMode(rawValue: name) else { throw BoardError.invalid }
+          try self?.board?.setVideo(true)
+          self?.feed = mode
         }
-        self?.feed = mode
         self?.log("feed · " + name)
         return
       }
@@ -500,9 +505,9 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     else { return [:] }
     state["mode"] = board.mode
     if board.mode == "calibrate" { state["calibration"] = board.scan.state }
-    state["feed"] = feed.rawValue
+    state["feed"] = board.library.settings.video ? feed.rawValue : "blank"
     state["lighting"] = lighting.status
-    state["snapshot"] = board.snapshot
+    if board.library.settings.video { state["snapshot"] = board.snapshot }
     state["logs"] = events
     state["latest"] = summary
     return state
@@ -619,7 +624,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       (Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime + frame.timestamp) * 1000
     meta["seq"] = Int(frame.timestamp * 1000)
     meta["frameCount"] = count
-    meta["feed"] = feed.rawValue
+    meta["feed"] = config.video ? feed.rawValue : "blank"
     if let m = reading {
       meta["motionTime"] = m.timestamp
       meta["gyro"] = [m.rotationRate.x, m.rotationRate.y, m.rotationRate.z]
