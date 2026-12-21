@@ -1,0 +1,46 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "extended-srgb:0.06000,0.25000,0.43000,1.00000",
+      "extended-srgb:0.01200,0.04100,0.13500,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "name": "Jade mane",
+      "layers": [
+        {
+          "image-name": "Mane.svg",
+          "name": "Mane",
+          "glass": true
+        }
+      ],
+      "shadow": {"kind": "neutral", "opacity": 0.45},
+      "specular": true,
+      "translucency": {"enabled": true, "value": 0.32}
+    },
+    {
+      "name": "Ivory knight",
+      "layers": [
+        {
+          "image-name": "Knight.svg",
+          "name": "Knight",
+          "glass": true
+        }
+      ],
+      "shadow": {"kind": "neutral", "opacity": 0.55},
+      "specular": true,
+      "translucency": {"enabled": true, "value": 0.16}
+    },
+    {
+      "name": "Board",
+      "layers": [
+        {"image-name": "Board.svg", "name": "Board", "glass": true}
+      ],
+      "shadow": {"kind": "neutral", "opacity": 0.45},
+      "specular": true,
+      "translucency": {"enabled": true, "value": 0.24}
+    }
+  ],
+  "supported-platforms": {"squares": ["iOS"]}
+}
