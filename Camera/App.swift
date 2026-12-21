@@ -640,6 +640,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   func selectCorner(_ index: Int) {
     queue.async {
       try? self.board?.command(["type": "corner", "index": index])
+      self.reader.reset()
       self.publishCorner()
     }
   }
@@ -848,6 +849,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         return
       }
       try self?.board?.command(command)
+      if command["type"] as? String == "corner" { self?.reader.reset() }
       self?.publishCorner()
       self?.focus.reset()
       if self?.board?.library.settings.sound == false { self?.audio.stop() }
@@ -1002,8 +1004,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         trace: { [weak self] in self?.trace($0) },
         sound: { [weak self] cue in try? self?.audio.play(cue) })
       meta["recognition"] = reading
-    } else {
-      reader.reset()
     }
     let camera = frame.camera
     meta["pose"] = [pose.columns.0, pose.columns.1, pose.columns.2, pose.columns.3].flatMap {

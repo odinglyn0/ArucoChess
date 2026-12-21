@@ -93,7 +93,12 @@ final class BoardTests: XCTestCase {
     let initial = reader.combine(rows, at: 1.28)
     XCTAssertEqual(initial.codes[52], "wP")
     XCTAssertEqual(initial.cue, .beep)
-    let rotated = (0..<64).map { rows[(7 - $0 % 8) * 8 + $0 / 8] }
+    var rotated = rows
+    for i in 0..<64 {
+      let row = 7 - i % 8
+      let col = i / 8
+      rotated[i] = rows[row * 8 + col]
+    }
     for n in 5..<18 {
       let result = reader.combine(rotated, at: Double(n) * 0.32)
       XCTAssertEqual(result.codes, initial.codes)
@@ -122,6 +127,34 @@ final class BoardTests: XCTestCase {
       if result.cue == .beep { beeps += 1 }
     }
     XCTAssertEqual(beeps, 1)
+  }
+
+  func testFlatSquareVetoesGhostAndAlignmentUsesImageEvidence() {
+    var reader = PieceConsensus()
+    let rows = readings([0: 6, 8: 1, 16: 7])
+    var signal = Array(repeating: Float(0), count: 192)
+    signal[7 * 3] = 100
+    signal[7 * 3 + 2] = 35
+    signal[5 * 3 + 1] = 80
+    signal[5 * 3 + 2] = 35
+    for i in 0..<6 { _ = reader.combine(rows, at: Double(i) * 0.32, evidence: signal) }
+    let result = reader.combine(rows, at: 2, evidence: signal)
+    XCTAssertEqual(result.rotation, 1)
+    XCTAssertEqual(result.codes[7], "wK")
+    XCTAssertEqual(result.codes[5], "bP")
+    XCTAssertEqual(result.codes[6], ".")
+    XCTAssertEqual(result.codes[0], ".")
+  }
+
+  func testUnsupportedPieceExpiresToUnknown() {
+    var reader = PieceConsensus()
+    let rows = readings([0: 4])
+    for n in 0..<6 { _ = reader.combine(rows, at: Double(n) * 0.32) }
+    var disputed = rows
+    disputed[0] = Array(repeating: 1.0 / 13.0, count: 13)
+    XCTAssertEqual(reader.combine(disputed, at: 2).codes[0], "wR")
+    for n in 7..<16 { _ = reader.combine(disputed, at: Double(n) * 0.32) }
+    XCTAssertEqual(reader.combine(disputed, at: 5.2).codes[0], "?")
   }
 
   func testDuplicateKingsStayUncertain() {

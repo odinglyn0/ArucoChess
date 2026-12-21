@@ -214,6 +214,47 @@ static Mat fromThree(const Mat &gray, const Points &centres, const Points &point
     return result;
 }
 
+static Mat fromPair(const Mat &gray, const Points &points, const Points &matched,
+                    NSArray *k, const Mat &predicted, double &error) {
+    if(points.size()!=8 || matched.size()!=8 || k.count!=4) return {};
+    Mat intrinsics=(Mat_<double>(3,3)<<[k[0] doubleValue],0,[k[2] doubleValue],
+                    0,[k[1] doubleValue],[k[3] doubleValue],0,0,1);
+    std::vector<Point3f> anchors;
+    for(auto p:matched) anchors.emplace_back(p.x,p.y,0);
+    std::vector<Mat> rotations, translations;
+    solvePnPGeneric(anchors,points,intrinsics,noArray(),rotations,translations,false,SOLVEPNP_IPPE);
+    double best=0.07;
+    Mat result;
+    for(size_t n=0;n<rotations.size();++n) {
+        Mat pose;
+        Rodrigues(rotations[n],pose);
+        translations[n].copyTo(pose.col(2));
+        bool front=true;
+        for(auto edge:boardEdges)
+            if (pose.at<double>(2,0)*edge.x+pose.at<double>(2,1)*edge.y+pose.at<double>(2,2)<=0) front=false;
+        if(!front) continue;
+        Mat candidate=(intrinsics*pose).inv();
+        double rms=0;
+        if(!validProjection(candidate,gray) || !reliable(points,matched,candidate,rms) || rms>0.042) continue;
+        double score=rms;
+        if(!predicted.empty()) {
+            Points pixels,prior;
+            perspectiveTransform(boardEdges,pixels,candidate.inv());
+            perspectiveTransform(pixels,prior,predicted);
+            double distance=0;
+            for(int i=0;i<4;++i) distance+=norm(prior[i]-boardEdges[i])*0.25;
+            if(distance>1.3) continue;
+            score+=distance*0.02;
+        }
+        if(score<best) {
+            best=score;
+            result=candidate;
+            error=rms;
+        }
+    }
+    return result;
+}
+
 struct BoardModel {
     SquareMesh mesh;
     Points reference, anchorShape;
@@ -320,6 +361,18 @@ struct BoardModel {
                 if(!mapping.empty()) details[@"source"]=@"three anchors";
             }
         }
+        if(mapping.empty() && visible.size()==2 && anchorShape.size()==16) {
+            const Points &shape=reference.size()==16 ? reference : anchorShape;
+            Points matched;
+            for(int index:visible) matched.insert(matched.end(),shape.begin()+4*index,shape.begin()+4*index+4);
+            Mat predicted;
+            if(continuous) predicted=prior*rotation.inv();
+            mapping=fromPair(gray,points,matched,settings[@"intrinsics"],predicted,rms);
+            if(!mapping.empty()) {
+                details[@"source"]=@"two anchors";
+                details[@"rmsSquares"]=@(rms);
+            }
+        }
         if (!mapping.empty()) {
             lastAnchored = now;
             resize(gray,half,cv::Size(),0.5,0.5,INTER_AREA);
@@ -353,6 +406,53 @@ struct BoardModel {
 - (instancetype)init {
     if ((self = [super init])) BoundaryModel::shared();
     return self;
+}
+
++ (NSArray<NSNumber *> *)squareEvidence:(CVPixelBufferRef)buffer grid:(NSArray *)grid {
+    if(grid.count!=9 || CVPixelBufferGetPlaneCount(buffer)<1 ||
+       CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return @[];
+    NSMutableArray *output=[NSMutableArray arrayWithCapacity:192];
+    try {
+        Mat y((int)CVPixelBufferGetHeightOfPlane(buffer,0),(int)CVPixelBufferGetWidthOfPlane(buffer,0),
+              CV_8UC1,CVPixelBufferGetBaseAddressOfPlane(buffer,0),CVPixelBufferGetBytesPerRowOfPlane(buffer,0));
+        auto location=[&](int r, int f) {
+            NSArray *p=grid[r][f];
+            return Point2f([p[0] floatValue],[p[1] floatValue]);
+        };
+        Points unit={{0,0},{40,0},{40,40},{0,40}};
+        for(int r=0;r<8;++r) for(int f=0;f<8;++f) {
+            Points sensor={location(r,f),location(r,f+1),location(r+1,f+1),location(r+1,f)};
+            Mat patch;
+            warpPerspective(y,patch,getPerspectiveTransform(unit,sensor),cv::Size(40,40),
+                            INTER_LINEAR|WARP_INVERSE_MAP,BORDER_REPLICATE);
+            GaussianBlur(patch,patch,cv::Size(3,3),0.9);
+            cv::Scalar mean,sd;
+            meanStdDev(patch(cv::Rect(5,5,30,30)),mean,sd);
+            float light=0,dark=0;
+            for(int j=13;j<=27;j+=2) for(int i=13;i<=27;i+=2) {
+                for(int radius:{7,10,12}) {
+                    float inner=0;
+                    for(int v=-3;v<=3;v+=3) for(int u=-3;u<=3;u+=3)
+                        inner+=patch.at<uchar>(j+v,i+u)/9.f;
+                    float delta[12];
+                    for(int n=0;n<12;++n) {
+                        float a=n*float(CV_PI/6);
+                        delta[n]=inner-patch.at<uchar>(j+cvRound(radius*sin(a)),i+cvRound(radius*cos(a)));
+                    }
+                    std::sort(delta,delta+12);
+                    light=std::max(light,0.65f*delta[3]+0.35f*delta[6]);
+                    dark=std::max(dark,-0.65f*delta[8]-0.35f*delta[5]);
+                }
+            }
+            [output addObject:@(light)];
+            [output addObject:@(dark)];
+            [output addObject:@(sd[0])];
+        }
+    } catch (const cv::Exception &) {
+        [output removeAllObjects];
+    }
+    CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);
+    return output;
 }
 
 + (BOOL)prepareImage:(CVPixelBufferRef)buffer transform:(NSArray<NSNumber *> *)coefficients tensor:(MLMultiArray *)tensor {
@@ -482,6 +582,12 @@ struct BoardModel {
     NSMutableDictionary *fit = [NSMutableDictionary dictionary];
     Mat mapping = _board.update(gray, settings, src, points, visible, fit);
     NSArray *grid = _board.mesh.update(gray, mapping, corners, settings, fit, visible.size()==4);
+    if ([fit[@"source"] isEqual:@"two anchors"] && ([fit[@"segments"] intValue]<55 || [fit[@"cells"] intValue]<6)) {
+        grid=@[];
+        fit[@"source"]=@"searching";
+        _board.prior.release();
+        _board.mesh.filtered.clear();
+    }
     NSMutableArray *markers = [NSMutableArray array];
 
     for (size_t i = 0; i < ids.size(); ++i) {
