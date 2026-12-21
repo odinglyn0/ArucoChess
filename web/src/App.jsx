@@ -714,9 +714,88 @@ function DeviceLog({ sid, logs }) {
   );
 }
 
+function Measurements({ current, history, fit, held }) {
+  const values = history.slice(-8);
+  const last = current ?? values.at(-1);
+  const span = (key) => {
+    const all = values.map((v) => v[key]);
+    return Math.max(...all) - Math.min(...all);
+  };
+  return (
+    <section className="card">
+      <div className="row">
+        <h3>Board dimensions</h3>
+        <small>
+          {current ? "Live estimate" : last ? "Last estimate" : "Estimating"}
+        </small>
+      </div>
+      {last ? (
+        <div className="measure">
+          <strong>
+            ≈ {last.width} × {last.height} mm
+          </strong>
+          <small>
+            {last.source}
+            {last.pitch ? " · typical square ≈ " + last.pitch + " mm" : ""}
+          </small>
+          {values.length > 1 && (
+            <small>
+              Recent spread · {span("width")} mm wide · {span("height")} mm tall
+            </small>
+          )}
+          {last.cells && (
+            <small>
+              Hover over a square on the live board for its estimated size
+            </small>
+          )}
+        </div>
+      ) : null}
+      {!current && (
+        <small className="mesh-summary">
+          Keep all four tags visible and move the phone slightly sideways while
+          the board stays still.
+        </small>
+      )}
+      {(held || fit?.segments != null) && (
+        <small className="mesh-summary">
+          {held
+            ? "Holding last boundaries"
+            : fit.segments +
+              " / 144 edges measured · " +
+              fit.cells +
+              " complete squares"}
+          <br />
+          Solid edges are measured. Dashed edges are estimated.
+        </small>
+      )}
+    </section>
+  );
+}
+
 function Live({ status, frame, image, command, busy }) {
   const { settings, mode, snapshot, pieces: all, logs, error } = status.report;
   const [overlay, setOverlay] = useState(true);
+  const [history, setHistory] = useState([]);
+  const signature = [status.sid, settings.family, ...settings.anchors].join(
+    "/",
+  );
+  const current = frame?.millimetres;
+  useEffect(() => {
+    setHistory([]);
+  }, [signature]);
+  useEffect(() => {
+    if (!current) return;
+    setHistory((old) => {
+      const last = old.at(-1);
+      if (
+        last?.width === current.width &&
+        last.height === current.height &&
+        last.source === current.source
+      )
+        return old;
+      return [...old.slice(-7), current];
+    });
+  }, [signature, current]);
   const library = all.filter((p) => p.family === settings.family);
   const tags = frame?.tags || [];
   const calibrated = !!frame?.grid?.length;
@@ -745,6 +824,14 @@ function Live({ status, frame, image, command, busy }) {
             {...{ frame, image, overlay, setOverlay, command, busy }}
             report={status.report}
           />
+          {mode !== "register" && (
+            <Measurements
+              current={current}
+              history={history}
+              fit={frame?.fit}
+              held={frame?.gridHeld}
+            />
+          )}
           <DeviceLog key={status.sid} sid={status.sid} logs={logs} />
         </div>
         <div>
@@ -787,33 +874,8 @@ function Live({ status, frame, image, command, busy }) {
                 <Board
                   tags={tags}
                   library={library}
-                  dimensions={frame?.millimetres}
+                  dimensions={current ?? history.at(-1)}
                 />
-                {frame?.millimetres && (
-                  <div className="measure">
-                    <strong>
-                      ≈ {frame.millimetres.width} × {frame.millimetres.height}{" "}
-                      mm
-                    </strong>
-                    <small>
-                      Typical square ≈ {frame.millimetres.pitch} mm ·{" "}
-                      {frame.millimetres.source}
-                    </small>
-                    <small>Hover over a square for its estimated size</small>
-                  </div>
-                )}
-                {calibrated && (
-                  <small className="mesh-summary">
-                    {frame.gridHeld
-                      ? "Holding last boundaries"
-                      : (frame.fit?.segments ?? 0) +
-                        " / 144 edges measured · " +
-                        (frame.fit?.cells ?? 0) +
-                        " complete squares"}
-                    <br />
-                    Solid edges are measured. Dashed edges are estimated.
-                  </small>
-                )}
                 {!calibrated && (
                   <p>
                     The phone looks for the board automatically. Keep the four

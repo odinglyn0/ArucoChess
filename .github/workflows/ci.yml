@@ -41,7 +41,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - uses: supabase/setup-cli@v1
         with:
-          version: latest
+          version: "3.7.0"
       - run: supabase init
       - run: supabase start -x studio,logflare,vector,edge-runtime,imgproxy,storage-api,postgres-meta,inbucket,supavisor
       - run: supabase status -o json | uv run --locked python checks/session_api.py
