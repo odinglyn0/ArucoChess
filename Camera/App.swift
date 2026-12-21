@@ -10,205 +10,88 @@ struct ArucoChessApp: App {
 
   var body: some Scene {
     WindowGroup {
-      ZStack {
-        LensBackground().ignoresSafeArea()
-        if #available(iOS 26.0, *) {
-          GlassEffectContainer(spacing: 4) { console }
-        } else {
-          console
+      VStack(alignment: .leading, spacing: 0) {
+        Text("initialised")
+          .font(.system(.title2, design: .monospaced, weight: .medium))
+          .accessibilityAddTraits(.isHeader)
+          .padding(.vertical, 18)
+        Divider()
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(camera.lines.enumerated()), id: \.offset) { _, line in
+              LogEntry(line: line)
+            }
+          }
+          .font(.system(.footnote, design: .monospaced))
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.vertical, 16)
+          .textSelection(.enabled)
         }
+        Divider()
+        if let project = camera.prompt {
+          VStack(alignment: .leading, spacing: 6) {
+            Text("Share camera and motion with")
+              .foregroundStyle(.secondary)
+            Text(project + ".supabase.co")
+              .fontDesign(.monospaced)
+          }
+          .font(.subheadline)
+          .padding(.top, 16)
+        }
+        HStack(spacing: 12) {
+          if camera.running {
+            Button("End Session", role: .destructive, action: camera.end)
+              .foregroundStyle(.red)
+          } else {
+            Button("Scan Pair Code", action: camera.resume)
+          }
+          if camera.prompt != nil {
+            Button("Start Session", action: camera.accept)
+          }
+        }
+        .buttonStyle(ConsoleButton())
+        .padding(.vertical, 16)
       }
+      .padding(.horizontal, 20)
+      .background(Color.black.ignoresSafeArea())
       .preferredColorScheme(.dark)
       .onChange(of: phase, initial: true) { _, next in
         if next == .active { camera.resume() } else { camera.end() }
       }
     }
   }
-
-  private var console: some View {
-    VStack(spacing: 20) {
-      HStack(spacing: 14) {
-        Image(systemName: "viewfinder")
-          .font(.system(size: 28, weight: .medium))
-          .foregroundStyle(.mint)
-        Text("initialised")
-          .font(.system(.largeTitle, design: .rounded, weight: .semibold))
-          .tracking(-0.9)
-          .minimumScaleFactor(0.6)
-          .lineLimit(1)
-      }
-      .padding(.horizontal, 28)
-      .padding(.vertical, 16)
-      .surface(.capsule)
-      .padding(.top, 12)
-
-      ScrollView {
-        LazyVStack(spacing: 10) {
-          ForEach(Array(camera.lines.enumerated()), id: \.offset) { _, line in
-            LogEntry(line: line)
-          }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 8)
-      }
-      .scrollIndicators(.hidden)
-      .defaultScrollAnchor(.top)
-
-      if let project = camera.prompt {
-        VStack(spacing: 8) {
-          Image(systemName: "lock.shield.fill").font(.title2).foregroundStyle(.mint)
-          Text("Share camera and motion with")
-            .font(.subheadline)
-          Text(project + ".supabase.co")
-            .font(.system(.footnote, design: .monospaced, weight: .semibold))
-            .textSelection(.enabled)
-        }
-        .multilineTextAlignment(.center)
-        .frame(maxWidth: .infinity)
-        .padding(18)
-        .surface(.rect(cornerRadius: 28))
-        .padding(.horizontal, 20)
-
-        SessionControl(title: "Start Session", symbol: "play.fill", action: camera.accept)
-      }
-
-      if camera.running {
-        SessionControl(
-          title: "End Session", symbol: "stop.fill", destructive: true, action: camera.end)
-      } else if camera.prompt == nil {
-        SessionControl(title: "Scan Pair Code", symbol: "qrcode.viewfinder", action: camera.resume)
-      }
-    }
-    .padding(.bottom, 18)
-    .frame(maxWidth: 560)
-  }
 }
 
-extension View {
-  @ViewBuilder
-  fileprivate func surface<S: Shape>(_ shape: S, tint: Color? = nil, interactive: Bool = false)
-    -> some View
-  {
-    if #available(iOS 26.0, *) {
-      glassEffect(.regular.tint(tint).interactive(interactive), in: shape)
-    } else {
-      background(.ultraThinMaterial, in: shape)
-        .background(tint ?? .clear, in: shape)
-        .overlay(shape.stroke(.white.opacity(0.24), lineWidth: 1))
-    }
-  }
-}
-
-private struct SessionControl: View {
-  let title: String
-  let symbol: String
-  var destructive = false
-  let action: () -> Void
-
-  var body: some View {
-    Button(role: destructive ? .destructive : nil, action: action) {
-      Label(title, systemImage: symbol)
-        .font(.system(.title3, design: .rounded, weight: .semibold))
-        .foregroundStyle(.white)
-        .padding(.vertical, 18)
-        .frame(maxWidth: 290, minHeight: 66)
-        .contentShape(.capsule)
-    }
-    .buttonStyle(.plain)
-    .surface(
-      .capsule, tint: destructive ? .red.opacity(0.55) : .teal.opacity(0.54), interactive: true
-    )
-    .padding(.horizontal, 24)
+private struct ConsoleButton: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .font(.body.weight(.medium))
+      .padding(.vertical, 12)
+      .frame(maxWidth: .infinity, minHeight: 52)
+      .background(Color(white: configuration.isPressed ? 0.18 : 0.09), in: .rect(cornerRadius: 10))
+      .contentShape(.rect)
   }
 }
 
 private struct LogEntry: View {
   let line: String
-
-  private var symbol: String {
-    if line.contains("scan") { return "qrcode.viewfinder" }
-    if line.contains("captured") { return "checkmark.viewfinder" }
-    if line.contains("frame") { return "waveform.path.ecg" }
-    if line.contains("authorised") { return "lock.open.fill" }
-    if line.contains("realtime") { return "antenna.radiowaves.left.and.right" }
-    if line.contains("ended") { return "stop.circle" }
-    if line.contains("unavailable") || line.contains("expired") {
-      return "exclamationmark.triangle"
-    }
-    return "terminal"
-  }
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   var body: some View {
     let parts = line.components(separatedBy: "  ")
-    HStack(spacing: 14) {
-      Image(systemName: symbol)
-        .font(.system(size: 19, weight: .medium))
-        .symbolRenderingMode(.hierarchical)
-        .foregroundStyle(.mint)
-        .frame(width: 26)
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 5) {
-        if parts.count > 1 {
-          Text(parts[0]).font(.system(.caption2, design: .monospaced, weight: .medium))
-            .foregroundStyle(.white.opacity(0.72))
-        }
-        Text(parts.dropFirst(parts.count > 1 ? 1 : 0).joined(separator: "  "))
-          .font(.system(.subheadline, design: .monospaced, weight: .medium))
-          .fixedSize(horizontal: false, vertical: true)
+    let layout =
+      typeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+      : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
+    layout {
+      if parts.count > 1 {
+        Text(parts[0]).foregroundStyle(.secondary).fixedSize()
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
+      Text(parts.dropFirst(parts.count > 1 ? 1 : 0).joined(separator: "  "))
+        .foregroundStyle(Color(white: 0.88))
+        .fixedSize(horizontal: false, vertical: true)
     }
-    .padding(.horizontal, 18)
-    .padding(.vertical, 15)
-    .surface(.rect(cornerRadius: 24))
     .accessibilityElement(children: .combine)
-  }
-}
-
-private struct LensBackground: View {
-  var body: some View {
-    GeometryReader { proxy in
-      let width = proxy.size.width
-      let height = proxy.size.height
-      ZStack {
-        LinearGradient(
-          colors: [
-            Color(red: 0.02, green: 0.12, blue: 0.22), Color(red: 0.01, green: 0.045, blue: 0.115),
-          ],
-          startPoint: .top, endPoint: .bottom)
-        RadialGradient(
-          colors: [Color(red: 0.02, green: 0.76, blue: 0.68), .clear],
-          center: UnitPoint(x: 0.96, y: 0.19), startRadius: 0, endRadius: width * 0.92)
-        RadialGradient(
-          colors: [Color(red: 0.07, green: 0.37, blue: 0.82), .clear],
-          center: UnitPoint(x: 0.04, y: 0.83), startRadius: 0, endRadius: width)
-        ForEach(0..<3, id: \.self) { i in
-          let radius = width * (0.78 + CGFloat(i) * 0.20)
-          Circle()
-            .fill(
-              LinearGradient(
-                colors: [
-                  .mint.opacity(0.30), .cyan.opacity(0.04), .indigo.opacity(0.25),
-                  .black.opacity(0.08),
-                ],
-                startPoint: .topLeading, endPoint: .bottomTrailing)
-            )
-            .overlay(
-              Circle().strokeBorder(
-                AngularGradient(
-                  colors: [.clear, .white.opacity(0.38), .clear, .mint.opacity(0.52), .clear],
-                  center: .center),
-                lineWidth: 1.25)
-            )
-            .frame(width: radius * 2, height: radius * 2)
-            .shadow(color: .black.opacity(0.32), radius: 32, x: -18, y: -16)
-            .position(x: width * 1.08, y: height * 0.73)
-        }
-      }
-      .frame(width: width, height: height)
-      .clipped()
-    }
-    .accessibilityHidden(true)
   }
 }
 
@@ -227,6 +110,12 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   private var candidate: Pair?
   private var scanning = false
   private var events = [String]()
+  private let clock: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "HH:mm:ss"
+    return formatter
+  }()
   private var lastFrame = 0.0
   private var count = 0
   private var feedback = ReadFeedback()
@@ -337,7 +226,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   }
 
   private func log(_ text: String) {
-    let stamp = Date().formatted(date: .omitted, time: .standard)
+    let stamp = clock.string(from: Date())
     events.insert("\(stamp)  \(text)", at: 0)
     events = Array(events.prefix(24))
     let items = events
