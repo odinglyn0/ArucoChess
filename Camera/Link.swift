@@ -109,7 +109,7 @@ final class Link {
     guard active else { return }
     var state = report()
     state["error"] = failure
-    rpc("pulse", ["token": token, "ack": revision, "observation": state]) { result in
+    rpc("pulse", ["token": token, "ack": revision, "observation": state]) { [self] result in
       var delay = 0.65
       if let row = result as? [String: Any] {
         self.lastSuccess = Date()
