@@ -5,7 +5,7 @@ import XCTest
 @testable import ArucoChess
 
 final class BoardTests: XCTestCase {
-  func testRegistrationAndTracking() throws {
+  func testCornerTrackingAndStraightLines() throws {
     let database = try Database(path: ":memory:")
     let board = try Board(database)
     var buffer: CVPixelBuffer?
@@ -31,18 +31,7 @@ final class BoardTests: XCTestCase {
           in: CGRect(x: x - 15, y: 800 - y - 15, width: 30, height: 30))
       }
     }
-    try board.command(["type": "mode", "mode": "register"])
-    try draw([(3, 400, 400)])
-    for _ in 0..<2 { _ = board.observe(image) }
-    XCTAssertNil(board.snapshot)
-    _ = board.observe(image)
-    let snap = try XCTUnwrap(board.snapshot)
-    XCTAssertEqual(snap["id"] as? Int, 3)
-    XCTAssertEqual((snap["bytes"] as? [Int])?.count, 2)
-    try board.command([
-      "type": "assign", "id": 3, "family": 4, "piece": "wR", "nonce": try XCTUnwrap(snap["nonce"]),
-    ])
-    XCTAssertEqual(try Board(database).library.pieces.first?.piece, "wR")
+    XCTAssertThrowsError(try board.command(["type": "mode", "mode": "register"]))
     try draw([(90, 720, 80), (91, 80, 80), (92, 80, 720), (93, 720, 720), (3, 680, 680)])
     let result = board.observe(image)
     let tags = try XCTUnwrap(result["tags"] as? [[String: Any]])
@@ -53,63 +42,68 @@ final class BoardTests: XCTestCase {
     XCTAssertEqual((fit["confidence"] as? [Int])?.count, 144)
     XCTAssertEqual(fit["corrected"] as? Bool, false)
     XCTAssertEqual(result["seen"] as? Int, 4)
-    XCTAssertEqual(tags.count, 5)
-    XCTAssertEqual(tags.compactMap { $0["square"] as? String }, ["a1"])
-    try draw([(90, 720, 80), (91, 80, 80), (92, 80, 720), (3, 680, 680)])
-    let missing = try XCTUnwrap(
-      board.observe(image, at: ProcessInfo.processInfo.systemUptime + 1)["tags"] as? [[String: Any]]
-    )
-    XCTAssertTrue(missing.contains { $0["id"] as? Int == 3 })
-    XCTAssertTrue(missing.allSatisfy { $0["square"] == nil })
+    XCTAssertEqual(tags.count, 4)
+    XCTAssertFalse(tags.contains { $0["id"] as? Int == 3 })
+    for index in 0..<9 {
+      for line in [grid[index], grid.map({ $0[index] })] {
+        let x = line[0][0].doubleValue
+        let y = line[0][1].doubleValue
+        let dx = line[8][0].doubleValue - x
+        let dy = line[8][1].doubleValue - y
+        XCTAssertGreaterThan(hypot(dx, dy), 400)
+        for point in line {
+          let cross = (point[0].doubleValue - x) * dy - (point[1].doubleValue - y) * dx
+          XCTAssertEqual(cross / hypot(dx, dy), 0, accuracy: 0.01)
+        }
+      }
+    }
   }
 
-  func testDetectionSounds() {
-    var feedback = ReadFeedback()
-    var library = Library()
-    library.settings.stableFrames = 2
-    library.pieces = [Piece(family: 4, id: 8, piece: "bK")]
-    func track(_ ids: [Int], at time: Double) -> Cue? {
-      feedback.update(
-        mode: "track", snapshot: false, tags: ids.map { ["id": $0, "anchor": false] },
-        library: library, now: time)
+  func testDropChirpFollowsClockMinutes() {
+    var chirp = DropChirp()
+    XCTAssertTrue(chirp.allow(at: Date(timeIntervalSince1970: 60)))
+    XCTAssertFalse(chirp.allow(at: Date(timeIntervalSince1970: 119.99)))
+    XCTAssertTrue(chirp.allow(at: Date(timeIntervalSince1970: 120)))
+    XCTAssertFalse(chirp.allow(at: Date(timeIntervalSince1970: 120.01)))
+    XCTAssertTrue(chirp.allow(at: Date(timeIntervalSince1970: 3720)))
+  }
+
+  func testPieceConsensus() {
+    var consensus = PieceConsensus()
+    var empty = Array(repeating: Float(0), count: 13)
+    empty[0] = 1
+    var rows = Array(repeating: empty, count: 64)
+    rows[36][0] = 0.15
+    rows[36][1] = 0.85
+    XCTAssertEqual(consensus.combine(rows, at: 1).codes[36], "?")
+    let accepted = consensus.combine(rows, at: 1.3)
+    XCTAssertEqual(accepted.codes[36], "wP")
+    XCTAssertEqual(accepted.cue, .beep)
+    XCTAssertNil(consensus.combine(rows, at: 1.6).cue)
+    XCTAssertEqual(consensus.combine(rows, at: 4).codes[36], "?")
+    for square in [0, 1] {
+      rows[square][0] = 0
+      rows[square][6] = 1
     }
-    XCTAssertNil(track([], at: 0))
-    XCTAssertNil(track([8], at: 1))
-    XCTAssertEqual(track([8], at: 1.1), .beep)
-    XCTAssertNil(track([8], at: 1.2))
-    XCTAssertNil(track([], at: 2))
-    XCTAssertNil(track([8], at: 2.1))
-    XCTAssertNil(track([], at: 3))
-    XCTAssertEqual(track([], at: 4), .buzz)
-    XCTAssertNil(track([], at: 5))
-    feedback = ReadFeedback()
-    XCTAssertNil(
-      feedback.update(mode: "register", snapshot: false, tags: [], library: library, now: 0))
-    XCTAssertEqual(
-      feedback.update(mode: "register", snapshot: false, tags: [], library: library, now: 2), .buzz)
-    XCTAssertEqual(
-      feedback.update(mode: "register", snapshot: true, tags: [], library: library, now: 3), .beep)
-    XCTAssertNil(
-      feedback.update(mode: "register", snapshot: true, tags: [], library: library, now: 4))
+    let conflict = consensus.combine(rows, at: 4.3)
+    XCTAssertEqual(conflict.codes[0], "?")
+    XCTAssertEqual(conflict.codes[1], "?")
+    XCTAssertEqual(consensus.combine(rows, at: 6.1).cue, .buzz)
+    XCTAssertNil(consensus.combine(rows, at: 6.2).cue)
   }
 
   func testTagHoldAndEviction() throws {
     var history = TagHistory()
-    var observation: [String: Any] = ["tags": [["id": 2, "square": "e4"]]]
+    var observation: [String: Any] = ["tags": [["id": 2]]]
     history.smooth(&observation, at: 1, hold: 0.45)
     observation = ["tags": []]
     history.smooth(&observation, at: 1.3, hold: 0.45)
     let held = try XCTUnwrap((observation["tags"] as? [[String: Any]])?.first)
     XCTAssertEqual(held["held"] as? Bool, true)
-    XCTAssertEqual(held["square"] as? String, "e4")
+    XCTAssertEqual(held["id"] as? Int, 2)
     observation = ["tags": []]
     history.smooth(&observation, at: 1.46, hold: 0.45)
     XCTAssertEqual((observation["tags"] as? [[String: Any]])?.count, 0)
-    observation = ["tags": [["id": 2, "square": "e4"]]]
-    history.smooth(&observation, at: 2, hold: 0.45)
-    observation = ["tags": [["id": 3, "square": "e4"]]]
-    history.smooth(&observation, at: 2.1, hold: 0.45)
-    XCTAssertEqual((observation["tags"] as? [[String: Any]])?.count, 1)
   }
 
   func testMaskNeverRevealsHeldTags() {

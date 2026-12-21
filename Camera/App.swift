@@ -683,7 +683,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   }()
   private var lastFrame = 0.0
   private var count = 0
-  private var feedback = ReadFeedback()
+  private let reader = PieceReader()
   private let audio = MediaFeedback()
   private var quality = 0.65
   private var measurement = BoardMeasure()
@@ -753,7 +753,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       self.session.pause()
       self.motion.stopDeviceMotionUpdates()
       self.audio.stop()
-      self.feedback = ReadFeedback()
+      self.reader.reset()
       self.link?.end(revoke: revoke)
       if revoke { ResumeTicket.clear() }
       self.link = nil
@@ -805,7 +805,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       self.focus.reset()
       self.lighting.reset()
       self.audio.stop()
-      self.feedback = ReadFeedback()
+      self.reader.reset()
       self.feed = .redacted
       self.motion.stopDeviceMotionUpdates()
       self.link?.end()
@@ -835,14 +835,14 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       try self?.board?.command(command)
       self?.publishCorner()
       self?.focus.reset()
-      self?.feedback = ReadFeedback()
+      self?.reader.reset()
       if self?.board?.library.settings.sound == false { self?.audio.stop() }
       self?.log("applied \(command["type"] as? String ?? "command")")
     }
     link.report = { [weak self] in self?.report() ?? [:] }
     log("ARKit → detector · camera pose, luma and IMU active")
     try? self.board?.command([
-      "type": "mode", "mode": ticket?.mode == "preview" ? "track" : ticket?.mode ?? "track",
+      "type": "mode", "mode": ticket?.mode == "calibrate" ? "calibrate" : "track",
     ])
     link.begin()
   }
@@ -855,7 +855,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     if board.mode == "calibrate" { state["calibration"] = board.scan.state }
     state["feed"] = board.library.settings.video ? feed.rawValue : "blank"
     state["lighting"] = lighting.status
-    if board.library.settings.video { state["snapshot"] = board.snapshot }
     state["logs"] = Array(events.prefix(12))
     state["latest"] = summary
     return state
@@ -920,7 +919,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     lastFrame = frame.timestamp
     count += 1
     let start = ProcessInfo.processInfo.systemUptime
-    let hadSnapshot = board.snapshot != nil
     let reading = motion.deviceMotion
     let omega =
       reading.map { hypot(hypot($0.rotationRate.x, $0.rotationRate.y), $0.rotationRate.z) } ?? 0
@@ -961,7 +959,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       tags: tags, hints: meta.removeValue(forKey: "hints") as? [[NSNumber]] ?? [],
       now: frame.timestamp, hold: Double(config.holdMs ?? 450) / 1000, omega: omega,
       focal: Double(frame.camera.intrinsics.columns.0.x), enabled: true)
-    if !hadSnapshot && board.snapshot != nil { log("tag captured") }
     let detectionMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
     cost = cost * 0.88 + detectionMs * 0.12
     if let adjustment = lighting.adjust(
@@ -976,11 +973,14 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     {
       log(change)
     }
-    if let cue = feedback.update(
-      mode: board.mode, snapshot: board.snapshot != nil,
-      tags: meta["tags"] as? [[String: Any]] ?? [], library: board.library, now: frame.timestamp)
-    {
-      do { try audio.play(cue) } catch { log("media audio unavailable") }
+    if board.scan.index == nil {
+      let reading = reader.observe(
+        frame, metadata: meta, layout: config.anchors, queue: queue,
+        trace: { [weak self] in self?.trace($0) },
+        sound: { [weak self] cue in try? self?.audio.play(cue) })
+      meta["recognition"] = reading
+    } else {
+      reader.reset()
     }
     let camera = frame.camera
     meta["pose"] = [pose.columns.0, pose.columns.1, pose.columns.2, pose.columns.3].flatMap {
@@ -1021,7 +1021,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       lastOptics = target
     }
     let detected = tags.filter { $0["held"] as? Bool != true }.map { tag in
-      "#\(tag["id"] ?? "?")" + ((tag["square"] as? String).map { "→" + $0 } ?? "")
+      "#\(tag["id"] ?? "?")"
     }.joined(separator: " ")
     let engine = fit["model"] as? String ?? "idle"
     let inference = fit["inferenceMs"] as? Double ?? 0
@@ -1120,8 +1120,8 @@ struct FocusPlanner {
       return (0...1).contains(p.x) && (0...1).contains(p.y) ? p : nil
     }
     let fresh = tags.filter { $0["held"] as? Bool != true && $0["duplicate"] as? Bool != true }
-    let pieces = fresh.filter { $0["anchor"] as? Bool != true }
-    let choices = pieces.isEmpty ? fresh : pieces
+    let candidates = fresh.filter { $0["anchor"] as? Bool != true }
+    let choices = candidates.isEmpty ? fresh : candidates
     let ids = Set(choices.compactMap { $0["id"] as? Int })
     let recent = ids.subtracting(previous)
     let id = recent.min() ?? targetID.flatMap { ids.contains($0) ? $0 : nil } ?? ids.min()
@@ -1134,7 +1134,7 @@ struct FocusPlanner {
     }
     lastHint = hint
     if let id, let tag = choices.first(where: { $0["id"] as? Int == id }),
-      let p = location(tag["focus"] as? [NSNumber]), !pieces.isEmpty || stableHint == nil
+      let p = location(tag["focus"] as? [NSNumber]), !candidates.isEmpty || stableHint == nil
     {
       if let targetID, !ids.contains(targetID) && recent.isEmpty && now - seen < hold {
         return nil

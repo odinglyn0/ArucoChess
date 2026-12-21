@@ -137,15 +137,61 @@ struct SquareMesh {
         return result;
     }
 
-    static float shift(const Segments &lines, int line, int vertex) {
-        float total=0, weight=0.07f;
-        for(int i=std::max(0,vertex-2);i<std::min(8,vertex+2);++i) {
-            const auto &edge=lines[line][i];
-            float w=edge.strength*(i==vertex || i==vertex-1 ? 1.f : 0.16f);
-            total+=w*edge.offset;
-            weight+=w;
+    struct Line { float centre=0, tilt=0; };
+    using Bundle = std::array<Line,9>;
+    Bundle files{}, ranks{};
+
+    static Bundle straighten(const Segments &lines, const Axis &a, const Axis &b, const Bundle &history, bool continuous, bool moving) {
+        Bundle result{};
+        for(int i=0;i<9;++i) {
+            double intercept=0, tilt=0;
+            int samples=0;
+            for(auto edge:lines[i]) if(edge.strength>0) ++samples;
+            for(int iteration=0;iteration<5;++iteration) {
+                double sw=0.25, sx=0, sy=0, sxx=8000, sxy=0;
+                for(int j=0;j<8;++j) {
+                    const auto &edge=lines[i][j];
+                    if(edge.strength<=0) continue;
+                    double x=(b[j]+b[j+1])*0.5-144;
+                    double residual=edge.offset-intercept-tilt*x;
+                    double w=edge.strength/(1+residual*residual/4);
+                    sw+=w;
+                    sx+=w*x;
+                    sy+=w*edge.offset;
+                    sxx+=w*x*x;
+                    sxy+=w*x*edge.offset;
+                }
+                tilt=std::clamp((sw*sxy-sx*sy)/(sw*sxx-sx*sx),-0.024,0.024);
+                intercept=std::clamp((sy-tilt*sx)/sw,-3.0,3.0);
+            }
+            float support=std::min(samples/5.f,1.f);
+            result[i]={a[i]+float(intercept)*support,float(tilt)*support};
         }
-        return total/weight;
+        double centre=0, pitch=0, angle=0, convergence=0;
+        for(int i=0;i<9;++i) {
+            centre+=result[i].centre/9.;
+            pitch+=result[i].centre*(i-4)/60.;
+            angle+=result[i].tilt/9.;
+            convergence+=result[i].tilt*(i-4)/60.;
+        }
+        for(int i=0;i<9;++i) {
+            auto &line=result[i];
+            float expected=centre+pitch*(i-4);
+            float slope=angle+convergence*(i-4);
+            line.centre=expected+0.55f*std::clamp(line.centre-expected,-1.7f,1.7f);
+            line.tilt=slope+0.35f*std::clamp(line.tilt-slope,-0.009f,0.009f);
+            if(continuous) {
+                float alpha=std::abs(line.centre-history[i].centre)>4 ? 0.8f : (moving ? 0.52f : 0.22f);
+                line.centre=history[i].centre+alpha*(line.centre-history[i].centre);
+                line.tilt=history[i].tilt+alpha*(line.tilt-history[i].tilt);
+            }
+        }
+        return result;
+    }
+
+    static Point2f intersect(Line file, Line rank) {
+        float x=(file.centre-144+file.tilt*(rank.centre-144))/(1-file.tilt*rank.tilt);
+        return {x+144,rank.centre+rank.tilt*x};
     }
 
     static Points quad(const Points &points, int file, int row) {
@@ -185,36 +231,37 @@ struct SquareMesh {
         Axis x=spacing(vx,known), y=spacing(hy,known);
         auto v=measure(vx,x,y), h=measure(hy,y,x);
         bool continuous=now-last<0.45 && now>=last && measured==known && filtered.size()==81;
+        bool moving=[fit[@"moving"] boolValue];
+        files=straighten(v,x,y,files,continuous,moving);
+        ranks=straighten(h,y,x,ranks,continuous,moving);
         Points nodes;
-        int strong=0, internal=0, represented=0, cells=0;
-        NSMutableArray *confidence=[NSMutableArray arrayWithCapacity:144];
-        for(auto lines:{&h,&v}) for(int l=0;l<=8;++l) {
-            int count=0;
-            for(auto edge:(*lines)[l]) {
-                [confidence addObject:@(cvRound(edge.strength*100))];
-                if(edge.strength>0) ++count;
-            }
-            strong+=count;
-            if(l>0 && l<8) {
-                internal+=count;
-                if(count>=3) ++represented;
-            }
-        }
         double change=0;
         for(int r=0;r<=8;++r) for(int f=0;f<=8;++f) {
-            Point2f p(x[f]+shift(v,f,r),y[r]+shift(h,r,f));
-            if(continuous) {
-                Point2f old=filtered[r*9+f];
-                double delta=norm(old-p);
-                change+=delta;
-                float alpha=delta>4 ? 0.78f : ([fit[@"moving"] boolValue] ? 0.55f : 0.28f);
-                if (v[f][std::max(0,r-1)].strength==0 && v[f][std::min(r,7)].strength==0 &&
-                    std::abs(old.x-p.x)<7) p.x=old.x;
-                if (h[r][std::max(0,f-1)].strength==0 && h[r][std::min(f,7)].strength==0 &&
-                    std::abs(old.y-p.y)<7) p.y=old.y;
-                p=old+(p-old)*alpha;
+            Point2f point=intersect(files[f],ranks[r]);
+            if(continuous) change+=norm(filtered[r*9+f]-point);
+            nodes.push_back(point);
+        }
+        int strong=0, internal=0, represented=0, cells=0;
+        NSMutableArray *confidence=[NSMutableArray arrayWithCapacity:144];
+        for(bool vertical:{false,true}) {
+            auto &lines=vertical ? v : h;
+            const auto &axis=vertical ? x : y;
+            for(int l=0;l<=8;++l) {
+                int count=0;
+                for(int j=0;j<8;++j) {
+                    auto &edge=lines[l][j];
+                    int idx=vertical ? j*9+l : l*9+j;
+                    auto mid=(nodes[idx]+nodes[idx+(vertical ? 9 : 1)])*0.5f;
+                    if(std::abs(axis[l]+edge.offset-(vertical ? mid.x : mid.y))>2.75f) edge.strength=0;
+                    [confidence addObject:@(cvRound(edge.strength*100))];
+                    if(edge.strength>0) ++count;
+                }
+                strong+=count;
+                if(l>0 && l<8) {
+                    internal+=count;
+                    if(count>=3) ++represented;
+                }
             }
-            nodes.push_back(p);
         }
         Points projected;
         perspectiveTransform(nodes,projected,rectify.inv());
@@ -245,18 +292,4 @@ struct SquareMesh {
         return rows;
     }
 
-    bool position(Point2f point, Point2f &xy, int &file, int &row) const {
-        if(pixels.size()!=81) return false;
-        for(int r=0;r<8;++r) for(int f=0;f<8;++f) {
-            Points cell=quad(pixels,f,r);
-            if(pointPolygonTest(cell,point,false)<0) continue;
-            const Points unit={{0,0},{1,0},{1,1},{0,1}};
-            Points uv;
-            perspectiveTransform(Points{point},uv,getPerspectiveTransform(cell,unit));
-            xy=Point2f(f,r)+uv[0];
-            file=f; row=r;
-            return true;
-        }
-        return false;
-    }
 };

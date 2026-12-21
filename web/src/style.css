@@ -38,7 +38,6 @@ button,
 a,
 .sql,
 nav,
-.entry,
 .check,
 h3,
 .kicker {
@@ -418,8 +417,7 @@ nav .active {
   height: 100%;
 }
 .stats,
-.fields,
-.picker {
+.fields {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 12px;
@@ -462,6 +460,7 @@ pre {
 .chess {
   display: grid;
   grid-template-columns: repeat(8, 1fr);
+  grid-template-rows: repeat(8, 1fr);
   aspect-ratio: 1;
   overflow: hidden;
   border-radius: 8px;
@@ -485,8 +484,7 @@ pre {
   top: 3%;
   opacity: 0.8;
 }
-.chess small:last-child:nth-last-child(1):is(:nth-child(2)),
-.chess > div:nth-child(n + 58) small {
+.chess small.file {
   top: auto;
   bottom: 2%;
   left: auto;
@@ -528,54 +526,35 @@ pre {
   border-radius: 20px;
   padding: 5px 10px;
 }
-.entry {
-  margin-top: 12px;
-  border-top: 1px solid var(--line);
-  padding-top: 12px;
-}
-.entry b {
-  margin-left: auto;
-}
-.empty {
-  text-align: center;
-  padding: 35px 10px;
-  color: var(--green);
-}
-.empty h3 {
-  justify-content: center;
-  margin-top: 14px;
-}
-.capture {
-  display: flex;
-  align-items: center;
-  gap: 22px;
-  background: #f2f4ee;
-  padding: 18px;
-  border-radius: 12px;
-  margin: 16px 0;
-}
-.capture img {
-  width: 47%;
-  border: 10px solid white;
-}
-.capture h3 {
-  font:
-    600 19px ui-monospace,
-    monospace;
-  margin: 8px 0;
-}
-.picker {
-  grid-template-columns: repeat(6, 1fr);
+.recognition-state {
+  margin-top: 15px;
+  display: grid;
   gap: 5px;
+  font-size: 14px;
 }
-.picker button {
-  padding: 7px 0;
-  background: #eff2ed;
-  border: 1px solid transparent;
+.mini-square {
+  position: absolute;
+  pointer-events: none;
+  font-size: 2cqw;
+  opacity: 0.58;
+  font-weight: 450;
 }
-.picker .selected {
-  background: #deefc9;
-  border-color: var(--green);
+.man + .mini-square,
+.unknown + .mini-square {
+  font-size: 1.8cqw;
+  opacity: 1;
+  background: #10271de0;
+  color: white;
+  padding: 0 0.35cqw;
+  border-radius: 0.45cqw;
+}
+.unknown {
+  position: absolute;
+  top: 4%;
+  font-size: 4cqw;
+  font-weight: 600;
+  color: #743b0c;
+  text-shadow: 0 0 3px #fff9d8;
 }
 @media (max-width: 850px) {
   .setup,

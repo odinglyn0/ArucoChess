@@ -4,63 +4,19 @@ enum Cue {
   case beep, buzz, chirp, ready
 }
 
-struct ReadFeedback {
-  private var previous = Set<Int>()
-  private var streaks = [Int: Int]()
-  private var failedSince: Double?
-  private var warned = false
-  private var captured = false
+struct DropChirp {
+  private var lastMinute: Int64?
 
-  mutating func update(
-    mode: String, snapshot: Bool, tags: [[String: Any]], library: Library, now: Double
-  ) -> Cue? {
-    guard library.settings.sound != false else { return nil }
-    if mode == "register" {
-      if snapshot {
-        guard !captured else { return nil }
-        captured = true
-        return .beep
-      }
-      return miss(now, after: 2)
-    }
-    guard mode == "track" else { return nil }
-    let ids = tags.filter { $0["anchor"] as? Bool == false }.compactMap { $0["id"] as? Int }
-    let held = Set(tags.filter { $0["held"] as? Bool == true }.compactMap { $0["id"] as? Int })
-    let known = Set(library.pieces.filter { $0.family == library.settings.family }.map(\.id))
-    let groups = Dictionary(grouping: ids, by: { $0 })
-    let readable = Set(
-      groups.compactMap { id, group in group.count == 1 && known.contains(id) ? id : nil })
-    streaks = streaks.filter { readable.contains($0.key) }
-    var added = false
-    for id in readable where !held.contains(id) {
-      streaks[id, default: 0] += 1
-      if streaks[id, default: 0] >= library.settings.stableFrames && previous.insert(id).inserted {
-        added = true
-      }
-    }
-    let missing = !previous.isSubset(of: readable)
-    if missing || ids.count != readable.count {
-      if let warning = miss(now, after: 0.75) {
-        previous.formIntersection(readable)
-        return warning
-      }
-      if warned { previous.formIntersection(readable) }
-    } else {
-      failedSince = nil
-      warned = false
-    }
-    return added ? .beep : nil
-  }
-
-  private mutating func miss(_ now: Double, after delay: Double) -> Cue? {
-    if failedSince == nil { failedSince = now }
-    guard !warned, let start = failedSince, now - start >= delay else { return nil }
-    warned = true
-    return .buzz
+  mutating func allow(at date: Date) -> Bool {
+    let minute = Int64(floor(date.timeIntervalSince1970 / 60))
+    guard lastMinute != minute else { return false }
+    lastMinute = minute
+    return true
   }
 }
 
 final class MediaFeedback {
+  private var drops = DropChirp()
   private let engine = AVAudioEngine()
   private let player = AVAudioPlayerNode()
   private let status = AVAudioPlayerNode()
@@ -120,9 +76,8 @@ final class MediaFeedback {
 
   func play(_ cue: Cue) throws {
     let now = ProcessInfo.processInfo.systemUptime
-    if cue == .chirp && now < quietUntil { return }
+    if cue == .chirp && (now < quietUntil || !drops.allow(at: Date())) { return }
     if cue == .ready { quietUntil = now + 1.2 }
-    if cue == .chirp { quietUntil = now + 0.75 }
     if !engine.isRunning {
       let session = AVAudioSession.sharedInstance()
       try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])

@@ -7,3 +7,5 @@ dist/
 *.xcodeproj/
 DerivedData/
 .env
+
+/Models/ChessQ.mlpackage/

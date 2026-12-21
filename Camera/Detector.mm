@@ -277,6 +277,57 @@ struct BoardModel {
     return self;
 }
 
++ (BOOL)prepareImage:(CVPixelBufferRef)buffer transform:(NSArray<NSNumber *> *)coefficients tensor:(MLMultiArray *)tensor {
+    if (coefficients.count!=6 || tensor.count!=3*644*644 || tensor.dataType!=MLMultiArrayDataTypeFloat32 ||
+        CVPixelBufferGetPlaneCount(buffer)!=2) return NO;
+    OSType format=CVPixelBufferGetPixelFormatType(buffer);
+    if(format!=kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+       format!=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) return NO;
+    if(CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return NO;
+    bool ok=false;
+    try {
+        Mat y((int)CVPixelBufferGetHeightOfPlane(buffer,0),(int)CVPixelBufferGetWidthOfPlane(buffer,0),
+              CV_8UC1,CVPixelBufferGetBaseAddressOfPlane(buffer,0),CVPixelBufferGetBytesPerRowOfPlane(buffer,0));
+        Mat uv((int)CVPixelBufferGetHeightOfPlane(buffer,1),(int)CVPixelBufferGetWidthOfPlane(buffer,1),
+               CV_8UC2,CVPixelBufferGetBaseAddressOfPlane(buffer,1),CVPixelBufferGetBytesPerRowOfPlane(buffer,1));
+        Mat transform(2,3,CV_32F);
+        for(int i=0;i<6;++i) transform.at<float>(i/3,i%3)=coefficients[i].floatValue;
+        Mat luma,chroma,oversampled;
+        Mat up=transform.clone();
+        for(int row=0;row<2;++row){
+            up.at<float>(row,2)-=(up.at<float>(row,0)+up.at<float>(row,1))*0.25f;
+            up.at<float>(row,0)*=0.5f;
+            up.at<float>(row,1)*=0.5f;
+            transform.at<float>(row,2)-=0.5f;
+        }
+        warpAffine(y,oversampled,up,cv::Size(1288,1288),INTER_LINEAR|WARP_INVERSE_MAP,BORDER_REPLICATE);
+        oversampled.convertTo(oversampled,CV_32F);
+        resize(oversampled,luma,cv::Size(644,644),0,0,INTER_AREA);
+        transform*=0.5f;
+        warpAffine(uv,chroma,transform,cv::Size(644,644),INTER_LINEAR|WARP_INVERSE_MAP,BORDER_REPLICATE);
+        bool full=format==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+        float *red=(float *)tensor.dataPointer, *green=red+644*644, *blue=green+644*644;
+        for(int r=0;r<644;++r) {
+            const auto *color=chroma.ptr<Vec2b>(r);
+            const auto *light=luma.ptr<float>(r);
+            for(int c=0;c<644;++c) {
+                int i=r*644+c;
+                float yy=(light[c]-(full?0:16))/(full?255.f:219.f);
+                float cb=(color[c][0]-128)/(full?255.f:224.f);
+                float cr=(color[c][1]-128)/(full?255.f:224.f);
+                red[i]=(std::clamp(yy+1.5748f*cr,0.f,1.f)-0.485f)/0.229f;
+                green[i]=(std::clamp(yy-0.187324f*cb-0.468124f*cr,0.f,1.f)-0.456f)/0.224f;
+                blue[i]=(std::clamp(yy+1.8556f*cb,0.f,1.f)-0.406f)/0.225f;
+            }
+        }
+        ok=true;
+    } catch (const cv::Exception &) {
+        ok=false;
+    }
+    CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);
+    return ok;
+}
+
 - (NSString *)marker:(NSInteger)number family:(NSInteger)family {
     if (number < 0 || number >= 100) return @"";
     Mat image;
@@ -284,7 +335,7 @@ struct BoardModel {
     return png(image);
 }
 
-- (NSDictionary<NSString *, id> *)observe:(CVPixelBufferRef)buffer settings:(NSDictionary<NSString *, id> *)settings capture:(BOOL)capture {
+- (NSDictionary<NSString *, id> *)observe:(CVPixelBufferRef)buffer settings:(NSDictionary<NSString *, id> *)settings {
     if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return @{};
     NSDictionary *result = @{};
     try {
@@ -292,7 +343,7 @@ struct BoardModel {
         Mat gray((int)CVPixelBufferGetHeight(buffer), (int)CVPixelBufferGetWidth(buffer), CV_8UC1,
                  planar ? CVPixelBufferGetBaseAddressOfPlane(buffer, 0) : CVPixelBufferGetBaseAddress(buffer),
                  planar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) : CVPixelBufferGetBytesPerRow(buffer));
-        result = [self analyze:gray settings:settings capture:capture];
+        result = [self analyze:gray settings:settings];
     } catch (const cv::Exception &error) {
         result = @{@"problem": [NSString stringWithUTF8String:error.what()]};
     }
@@ -300,7 +351,7 @@ struct BoardModel {
     return result;
 }
 
-- (NSDictionary *)analyze:(const Mat &)gray settings:(NSDictionary *)settings capture:(BOOL)capture {
+- (NSDictionary *)analyze:(const Mat &)gray settings:(NSDictionary *)settings {
     int family = [settings[@"family"] intValue], minimum = [settings[@"minPixels"] intValue];
     bool refine = [settings[@"refine"] boolValue];
     if (!_engine || _family != family || _minimum != minimum || _refine != refine) {
@@ -351,8 +402,7 @@ struct BoardModel {
     Mat mapping = _board.update(gray, settings, src, points, visible, fit);
     NSArray *grid = _board.mesh.update(gray, mapping, corners, settings, fit, visible.size()==4);
     NSMutableArray *markers = [NSMutableArray array];
-    int candidate = -1;
-    int candidates = 0;
+
     for (size_t i = 0; i < ids.size(); ++i) {
         int tag = ids[i];
         Point2f p = locations[tag];
@@ -360,18 +410,7 @@ struct BoardModel {
         bool unique = counts[tag] == 1;
         NSMutableDictionary *item = [@{@"id": @(tag), @"corners": pairs(corners[i]), @"anchor": @(anchor),
                                       @"focus": @[@(p.x / gray.cols), @(p.y / gray.rows)], @"duplicate": @(!unique)} mutableCopy];
-        if (!anchor) {
-            ++candidates;
-            candidate = (int)i;
-            if (!mapping.empty() && unique) {
-                Point2f xy;
-                int file, row;
-                if (_board.mesh.position(p,xy,file,row)) {
-                    item[@"xy"] = @[@(xy.x), @(xy.y)];
-                    item[@"square"] = [NSString stringWithFormat:@"%c%d", 'a'+file, 8-row];
-                }
-            }
-        }
+        if (!anchor && ![settings[@"scanning"] boolValue]) continue;
         [markers addObject:item];
     }
     NSMutableDictionary *output = [@{@"tags": markers, @"grid": grid, @"fit": fit, @"seen": @(src.size())} mutableCopy];
@@ -383,18 +422,7 @@ struct BoardModel {
     output[@"brightness"]=@(average[0]);
     output[@"contrast"]=@(deviation[0]);
     output[@"glare"]=@(countNonZero(meter>238) / (double)meter.total());
-    if (candidates == 0) output[@"hints"] = focusHints(gray, rejected, minimum);
-    if (capture && candidates == 1) {
-        int tag = ids[candidate];
-        Mat crop;
-        Points target = {{0,0},{255,0},{255,255},{0,255}};
-        warpPerspective(gray, crop, getPerspectiveTransform(corners[candidate], target), cv::Size(256,256));
-        Dictionary dict = familyFor(family);
-        const uchar *raw = dict.bytesList.ptr<uchar>(tag);
-        NSMutableArray *bytes = [NSMutableArray array];
-        for (int i = 0; i < (family * family + 7) / 8; ++i) [bytes addObject:@(raw[i])];
-        output[@"snapshot"] = @{@"id": @(tag), @"bytes": bytes, @"image": png(crop)};
-    }
+    if (!markers.count) output[@"hints"] = focusHints(gray, rejected, minimum);
     return output;
 }
 @end
