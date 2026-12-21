@@ -55,6 +55,36 @@ final class BoardTests: XCTestCase {
     XCTAssertTrue(missing.allSatisfy { $0["square"] == nil })
   }
 
+  func testDetectionSounds() {
+    var feedback = ReadFeedback()
+    var library = Library()
+    library.settings.stableFrames = 2
+    library.pieces = [Piece(family: 4, id: 8, piece: "bK")]
+    func track(_ ids: [Int], at time: Double) -> Cue? {
+      feedback.update(
+        mode: "track", snapshot: false, tags: ids.map { ["id": $0, "anchor": false] },
+        library: library, now: time)
+    }
+    XCTAssertNil(track([], at: 0))
+    XCTAssertNil(track([8], at: 1))
+    XCTAssertEqual(track([8], at: 1.1), .beep)
+    XCTAssertNil(track([8], at: 1.2))
+    XCTAssertNil(track([], at: 2))
+    XCTAssertNil(track([8], at: 2.1))
+    XCTAssertNil(track([], at: 3))
+    XCTAssertEqual(track([], at: 4), .buzz)
+    XCTAssertNil(track([], at: 5))
+    feedback = ReadFeedback()
+    XCTAssertNil(
+      feedback.update(mode: "register", snapshot: false, tags: [], library: library, now: 0))
+    XCTAssertEqual(
+      feedback.update(mode: "register", snapshot: false, tags: [], library: library, now: 2), .buzz)
+    XCTAssertEqual(
+      feedback.update(mode: "register", snapshot: true, tags: [], library: library, now: 3), .beep)
+    XCTAssertNil(
+      feedback.update(mode: "register", snapshot: true, tags: [], library: library, now: 4))
+  }
+
   func testInvalidConfiguration() throws {
     var settings = Settings()
     settings.anchors = [1, 1, 2, 3]

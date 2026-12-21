@@ -68,6 +68,8 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   private var events = [String]()
   private var lastFrame = 0.0
   private var count = 0
+  private var feedback = ReadFeedback()
+  private let audio = MediaFeedback()
   private var quality = 0.65
   private var summary = [String: Any]()
 
@@ -124,6 +126,8 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       self.scanning = false
       self.session.pause()
       self.motion.stopDeviceMotionUpdates()
+      self.audio.stop()
+      self.feedback = ReadFeedback()
       self.link?.end()
       self.link = nil
       self.candidate = nil
@@ -150,6 +154,8 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       }
       link.received = { [weak self] command in
         try self?.board?.command(command)
+        self?.feedback = ReadFeedback()
+        if self?.board?.library.settings.sound == false { self?.audio.stop() }
         self?.log("applied \(command["type"] as? String ?? "command")")
       }
       link.report = { [weak self] in self?.report() ?? [:] }
@@ -218,6 +224,13 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     let hadSnapshot = board.snapshot != nil
     var meta = board.observe(buffer)
     if !hadSnapshot && board.snapshot != nil { log("tag captured") }
+    let detectionMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
+    if let cue = feedback.update(
+      mode: board.mode, snapshot: board.snapshot != nil,
+      tags: meta["tags"] as? [[String: Any]] ?? [], library: board.library, now: frame.timestamp)
+    {
+      do { try audio.play(cue) } catch { log("media audio unavailable") }
+    }
     let camera = frame.camera
     let pose = camera.transform
     let intrinsics = camera.intrinsics
@@ -245,7 +258,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       let q = m.attitude.quaternion
       meta["quaternion"] = [q.x, q.y, q.z, q.w]
     }
-    meta["detectionMs"] = (ProcessInfo.processInfo.systemUptime - start) * 1000
+    meta["detectionMs"] = detectionMs
     summary = meta
     if count % (config.fps * 5) == 0 {
       log("frame \(count) · \(board.mode) · \(meta["seen"] ?? 0)/4 corners")

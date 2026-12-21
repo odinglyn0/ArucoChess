@@ -37,6 +37,10 @@ Choose the ArucoChess target, enable automatic signing and select your Apple tea
 
 Use a transparent playing surface, diffuse light, flat markers with white margins and an unobstructed view of all four corners. Mount the camera far enough away to focus across the board. Keep the corner and piece markers coplanar to minimise parallax. The calibrated coordinates measure tag centres in square widths from a8 toward h1.
 
+## Detection sounds
+
+The phone plays a short high beep at full app gain when it captures a tag or confirms a newly visible registered piece. A lower buzz sounds once after two seconds without a registration capture or after 750 ms of lost, unknown or duplicate IDs in tracking mode. A missed frame stays quiet. Use the iPhone media volume to set loudness, or disable **Detection sounds** in dashboard settings. Playback follows the active output route, including headphones.
+
 ## Transport and data lifetime
 
 - The Mac uses HTTPS Data API calls to manage one row per session. The phone uses restricted RPCs. The table denies direct access to anonymous and authenticated users. The current report includes the active capture, configuration, library, recent logs and latest observation. One command can be outstanding, with a revision and acknowledgement guarding concurrent changes.

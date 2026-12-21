@@ -1,0 +1,114 @@
+import AVFoundation
+
+enum Cue {
+  case beep, buzz
+}
+
+struct ReadFeedback {
+  private var previous = Set<Int>()
+  private var streaks = [Int: Int]()
+  private var failedSince: Double?
+  private var warned = false
+  private var captured = false
+
+  mutating func update(
+    mode: String, snapshot: Bool, tags: [[String: Any]], library: Library, now: Double
+  ) -> Cue? {
+    guard library.settings.sound != false else { return nil }
+    if mode == "register" {
+      if snapshot {
+        guard !captured else { return nil }
+        captured = true
+        return .beep
+      }
+      return miss(now, after: 2)
+    }
+    guard mode == "track" else { return nil }
+    let ids = tags.filter { $0["anchor"] as? Bool == false }.compactMap { $0["id"] as? Int }
+    let known = Set(library.pieces.filter { $0.family == library.settings.family }.map(\.id))
+    let groups = Dictionary(grouping: ids, by: { $0 })
+    let readable = Set(
+      groups.compactMap { id, group in group.count == 1 && known.contains(id) ? id : nil })
+    streaks = streaks.filter { readable.contains($0.key) }
+    var added = false
+    for id in readable {
+      streaks[id, default: 0] += 1
+      if streaks[id, default: 0] >= library.settings.stableFrames && previous.insert(id).inserted {
+        added = true
+      }
+    }
+    let missing = !previous.isSubset(of: readable)
+    if missing || ids.count != readable.count {
+      if let warning = miss(now, after: 0.75) {
+        previous.formIntersection(readable)
+        return warning
+      }
+      if warned { previous.formIntersection(readable) }
+    } else {
+      failedSince = nil
+      warned = false
+    }
+    return added ? .beep : nil
+  }
+
+  private mutating func miss(_ now: Double, after delay: Double) -> Cue? {
+    if failedSince == nil { failedSince = now }
+    guard !warned, let start = failedSince, now - start >= delay else { return nil }
+    warned = true
+    return .buzz
+  }
+}
+
+final class MediaFeedback {
+  private let engine = AVAudioEngine()
+  private let player = AVAudioPlayerNode()
+  private let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
+  private lazy var beep = tone(.beep)
+  private lazy var buzz = tone(.buzz)
+  private var active = false
+
+  init() {
+    engine.attach(player)
+    engine.connect(player, to: engine.mainMixerNode, format: format)
+  }
+
+  private func tone(_ cue: Cue) -> AVAudioPCMBuffer {
+    let duration = cue == .beep ? 0.17 : 0.32
+    let size = AVAudioFrameCount(duration * format.sampleRate)
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: size)!
+    buffer.frameLength = size
+    let samples = buffer.floatChannelData![0]
+    for i in 0..<Int(size) {
+      let t = Double(i) / format.sampleRate
+      let phase = 2 * Double.pi * t
+      let envelope = max(0, min(1, t / 0.005, (duration - t) / 0.012))
+      let signal =
+        cue == .beep
+        ? 0.98 * sin(phase * 1760)
+        : 0.72 * tanh(3 * sin(phase * 195)) * (0.75 + 0.25 * sin(phase * 32))
+      samples[i] = Float(signal * envelope)
+    }
+    return buffer
+  }
+
+  func play(_ cue: Cue) throws {
+    if !engine.isRunning {
+      let session = AVAudioSession.sharedInstance()
+      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+      try session.setActive(true)
+      active = true
+      try engine.start()
+    }
+    player.volume = 1
+    player.scheduleBuffer(cue == .beep ? beep : buzz, at: nil, options: .interrupts)
+    player.play()
+  }
+
+  func stop() {
+    guard active else { return }
+    player.stop()
+    engine.stop()
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    active = false
+  }
+}

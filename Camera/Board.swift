@@ -14,6 +14,7 @@ struct Settings: Codable, Equatable {
   var mbps = 6.0
   var quality = 75
   var video = true
+  var sound: Bool? = true
   var stableFrames = 3
 
   var valid: Bool {

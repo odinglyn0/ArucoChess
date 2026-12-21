@@ -583,6 +583,7 @@ function Controls({ settings, command, calibration = false }) {
             {number("quality", "Max quality (%)", 15, 95)}
             {toggle("refine", "Refine corners")}
             {toggle("video", "Stream video")}
+            {toggle("sound", "Detection sounds")}
           </div>
         </>
       )}
