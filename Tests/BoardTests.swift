@@ -28,7 +28,7 @@ final class BoardTests: XCTestCase {
         let bytes = try XCTUnwrap(Data(base64Encoded: board.detector.marker(id, family: 4)))
         canvas.draw(
           try XCTUnwrap(UIImage(data: bytes)?.cgImage),
-          in: CGRect(x: x - 30, y: 800 - y - 30, width: 60, height: 60))
+          in: CGRect(x: x - 15, y: 800 - y - 15, width: 30, height: 30))
       }
     }
     try board.command(["type": "mode", "mode": "register"])
@@ -46,9 +46,12 @@ final class BoardTests: XCTestCase {
     try draw([(96, 720, 80), (97, 80, 80), (98, 80, 720), (99, 720, 720), (3, 680, 680)])
     let result = board.observe(image)
     let tags = try XCTUnwrap(result["tags"] as? [[String: Any]])
+    XCTAssertEqual(result["seen"] as? Int, 4)
+    XCTAssertEqual(tags.count, 5)
     XCTAssertEqual(tags.compactMap { $0["square"] as? String }, ["a1"])
     try draw([(96, 720, 80), (97, 80, 80), (98, 80, 720), (3, 680, 680)])
     let missing = try XCTUnwrap(board.observe(image)["tags"] as? [[String: Any]])
+    XCTAssertTrue(missing.contains { $0["id"] as? Int == 3 })
     XCTAssertTrue(missing.allSatisfy { $0["square"] == nil })
   }
 
