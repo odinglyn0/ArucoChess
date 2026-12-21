@@ -292,4 +292,18 @@ struct SquareMesh {
         return rows;
     }
 
+    bool position(Point2f point, Point2f &xy, int &file, int &row) const {
+        if(pixels.size()!=81) return false;
+        for(int r=0;r<8;++r) for(int f=0;f<8;++f) {
+            Points cell=quad(pixels,f,r);
+            if(pointPolygonTest(cell,point,false)<0) continue;
+            const Points unit={{0,0},{1,0},{1,1},{0,1}};
+            Points uv;
+            perspectiveTransform(Points{point},uv,getPerspectiveTransform(cell,unit));
+            xy=Point2f(f,r)+uv[0];
+            file=f; row=r;
+            return true;
+        }
+        return false;
+    }
 };

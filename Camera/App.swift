@@ -640,7 +640,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   func selectCorner(_ index: Int) {
     queue.async {
       try? self.board?.command(["type": "corner", "index": index])
-      self.reader.reset()
+      self.feedback = ReadFeedback()
       self.publishCorner()
     }
   }
@@ -690,7 +690,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   }()
   private var lastFrame = 0.0
   private var count = 0
-  private let reader = PieceReader()
+  private var feedback = ReadFeedback()
   private let audio = MediaFeedback()
   private var quality = 0.65
   private var measurement = BoardMeasure()
@@ -776,7 +776,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     self.feed = .redacted
     self.motion.stopDeviceMotionUpdates()
     self.audio.stop()
-    self.reader.reset()
+    self.feedback = ReadFeedback()
     self.link?.end(revoke: revoke)
     if revoke { ResumeTicket.clear() }
     self.link = nil
@@ -849,7 +849,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         return
       }
       try self?.board?.command(command)
-      if command["type"] as? String == "corner" { self?.reader.reset() }
+      self?.feedback = ReadFeedback()
       self?.publishCorner()
       self?.focus.reset()
       if self?.board?.library.settings.sound == false { self?.audio.stop() }
@@ -858,7 +858,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     link.report = { [weak self] in self?.report() ?? [:] }
     log("ARKit → detector · camera pose, luma and IMU active")
     try? self.board?.command([
-      "type": "mode", "mode": ticket?.mode == "calibrate" ? "calibrate" : "track",
+      "type": "mode", "mode": ticket?.mode ?? "track",
     ])
     link.begin()
   }
@@ -872,6 +872,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     state["feed"] = board.library.settings.video ? feed.rawValue : "blank"
     state["lighting"] = lighting.status
     state["logs"] = Array(events.prefix(12))
+    if board.library.settings.video { state["snapshot"] = board.snapshot }
     state["latest"] = summary
     return state
   }
@@ -972,12 +973,13 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       intrinsics.columns.2.y,
     ]
     prediction["moving"] = moving
+    let hadSnapshot = board.snapshot != nil
     var meta = board.observe(buffer, at: frame.timestamp, motion: prediction)
     if board.mode == "calibrate" {
       meta["calibration"] = board.scan.state
       publishCorner()
-      if let error = meta["calibrationError"] as? String { log(error) }
     }
+    if let error = meta["calibrationError"] as? String { log(error) }
     meta["millimetres"] = measurement.update(frame, meta: meta, anchors: config.anchors)
     let tags = meta["tags"] as? [[String: Any]] ?? []
     meta["optics"] = focus.update(
@@ -998,12 +1000,18 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     {
       log(change)
     }
-    if board.scan.index == nil {
-      let reading = reader.observe(
-        frame, metadata: meta, layout: config.anchors, queue: queue,
-        trace: { [weak self] in self?.trace($0) },
-        sound: { [weak self] cue in try? self?.audio.play(cue) })
-      meta["recognition"] = reading
+    if !hadSnapshot && board.snapshot != nil { log("top tag captured") }
+    if let cue = feedback.update(
+      mode: board.mode, snapshot: board.snapshot != nil,
+      recognition: meta["recognition"] as? [String: Any], library: board.library,
+      now: frame.timestamp)
+    {
+      try? audio.play(cue)
+    }
+    if let report = meta["recognition"] as? [String: Any] {
+      trace(
+        "top tags · \(report["count"] ?? 0) placed · \(report["learning"] ?? 0) need parallax · \(report["unknown"] ?? 0) unresolved"
+      )
     }
     let camera = frame.camera
     meta["pose"] = [pose.columns.0, pose.columns.1, pose.columns.2, pose.columns.3].flatMap {

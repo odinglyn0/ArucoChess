@@ -31,7 +31,18 @@ final class BoardTests: XCTestCase {
           in: CGRect(x: x - 15, y: 800 - y - 15, width: 30, height: 30))
       }
     }
-    XCTAssertThrowsError(try board.command(["type": "mode", "mode": "register"]))
+    try board.command(["type": "mode", "mode": "register"])
+    try draw([(3, 400, 400)])
+    for _ in 0..<2 { _ = board.observe(image) }
+    XCTAssertNil(board.snapshot)
+    _ = board.observe(image)
+    let snap = try XCTUnwrap(board.snapshot)
+    XCTAssertEqual(snap["id"] as? Int, 3)
+    XCTAssertEqual((snap["bytes"] as? [Int])?.count, 2)
+    try board.command([
+      "type": "assign", "id": 3, "family": 4, "piece": "wR", "nonce": try XCTUnwrap(snap["nonce"]),
+    ])
+    XCTAssertEqual(try Board(database).library.pieces.first?.piece, "wR")
     try draw([(90, 720, 80), (91, 80, 80), (92, 80, 720), (93, 720, 720), (3, 680, 680)])
     let result = board.observe(image)
     let tags = try XCTUnwrap(result["tags"] as? [[String: Any]])
@@ -43,7 +54,9 @@ final class BoardTests: XCTestCase {
     XCTAssertEqual(fit["corrected"] as? Bool, false)
     XCTAssertEqual(result["seen"] as? Int, 4)
     XCTAssertEqual(tags.count, 4)
-    XCTAssertFalse(tags.contains { $0["id"] as? Int == 3 })
+    let next = board.observe(image)
+    let stable = try XCTUnwrap(next["tags"] as? [[String: Any]])
+    XCTAssertTrue(stable.contains { $0["id"] as? Int == 3 })
     for index in 0..<9 {
       for line in [grid[index], grid.map({ $0[index] })] {
         let x = line[0][0].doubleValue
@@ -75,99 +88,81 @@ final class BoardTests: XCTestCase {
     XCTAssertTrue(chirp.allow(at: Date(timeIntervalSince1970: 3720)))
   }
 
-  private func readings(_ pieces: [Int: Int]) -> [[Float]] {
-    (0..<64).map { i in
-      var row = Array(repeating: Float(0), count: 13)
-      row[pieces[i] ?? 0] = 1
-      return row
+  private struct Scene {
+    var tracker = TopTags()
+    var library = Library(pieces: [
+      Piece(family: 4, id: 4, piece: "bR", height: 0.9),
+      Piece(family: 4, id: 5, piece: "wR", height: 0.85),
+    ])
+    var held = [Int]()
+    var published = [Int]()
+
+    @discardableResult
+    mutating func read(
+      _ time: Double, id: Int? = nil, x: Double = 4.5, clear: [Int] = [],
+      duplicate: Bool = false, seen: Int = 4
+    ) -> [Int] {
+      var tags = [[String: Any]]()
+      if let id {
+        let ray: [Double] = [x, 5.5, 0, 0]
+        tags.append(["id": id, "anchor": false, "ray": ray, "pixels": 18, "duplicate": duplicate])
+      }
+      var meta: [String: Any] = [
+        "fit": ["segments": 120], "seen": seen, "tags": tags, "clearTags": clear,
+      ]
+      _ = tracker.update(&meta, library: &library, now: time)
+      published = (meta["tags"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? Int }
+      let report = meta["recognition"] as? [String: Any]
+      held = report?["held"] as? [Int] ?? []
+      return report?["ids"] as? [Int] ?? []
+    }
+
+    mutating func place(_ id: Int, at start: Double) {
+      for i in 0..<4 { read(start + Double(i) * 0.1, id: id) }
     }
   }
 
-  func testBufferHoldsThroughRotationNoiseAndLoss() {
-    var reader = PieceConsensus()
-    let rows = readings([52: 1, 4: 12, 57: 2, 60: 6])
-    for n in 0..<4 {
-      let result = reader.combine(rows, at: Double(n) * 0.32)
-      XCTAssertTrue(result.codes.allSatisfy { $0 == "?" })
-    }
-    let initial = reader.combine(rows, at: 1.28)
-    XCTAssertEqual(initial.codes[52], "wP")
-    XCTAssertEqual(initial.cue, .beep)
-    var rotated = rows
-    for i in 0..<64 {
-      let row = 7 - i % 8
-      let col = i / 8
-      rotated[i] = rows[row * 8 + col]
-    }
-    for n in 5..<18 {
-      let result = reader.combine(rotated, at: Double(n) * 0.32)
-      XCTAssertEqual(result.codes, initial.codes)
-      XCTAssertNil(result.cue)
-    }
-    reader.interrupt()
-    for n in 0..<6 {
-      let result = reader.combine(readings([20: 1]), at: 10 + Double(n) * 0.32)
-      XCTAssertEqual(result.codes, initial.codes)
-      XCTAssertGreaterThan(result.held, 0)
-    }
-    XCTAssertEqual(reader.combine(rows, at: 20).codes, initial.codes)
+  func testTopTagLossAndMove() {
+    var scene = Scene()
+    scene.place(4, at: 0)
+    XCTAssertEqual(scene.read(0.5)[44], 4)
+    XCTAssertTrue(scene.held.isEmpty)
+    XCTAssertEqual(scene.read(3, seen: 0)[44], 4)
+    XCTAssertEqual(scene.held, [44])
+    XCTAssertEqual(scene.read(4, id: 4, duplicate: true)[44], 4)
+    XCTAssertEqual(scene.read(4.1, id: 4, x: 5.01)[44], 4)
+    XCTAssertEqual(scene.read(4.2, id: 4, x: 5.5)[44], 4)
+    XCTAssertEqual(scene.read(4.3, id: 4, x: 5.5)[44], 4)
+    let moved = scene.read(4.4, id: 4, x: 5.5)
+    XCTAssertEqual(moved[44], -1)
+    XCTAssertEqual(moved[45], 4)
   }
 
-  func testMoveCommitsBothSquaresTogether() {
-    var reader = PieceConsensus()
-    let rows = readings([52: 1, 4: 12, 57: 2, 60: 6])
-    for n in 0..<6 { _ = reader.combine(rows, at: Double(n) * 0.32) }
-    let moved = readings([36: 1, 4: 12, 57: 2, 60: 6])
-    var beeps = 0
-    for n in 6..<15 {
-      let result = reader.combine(moved, at: Double(n) * 0.32)
-      XCTAssertEqual([result.codes[52], result.codes[36]].filter { $0 == "wP" }.count, 1)
-      if n < 10 { XCTAssertEqual(result.codes[52], "wP") }
-      if n == 14 { XCTAssertEqual(result.codes[36], "wP") }
-      if result.cue == .beep { beeps += 1 }
+  func testPhantomsAndCapturedPieces() {
+    var scene = Scene()
+    scene.read(0, id: 17)
+    XCTAssertTrue(scene.published.isEmpty)
+    scene.read(0.1, id: 4)
+    XCTAssertTrue(scene.published.isEmpty)
+    XCTAssertFalse(scene.read(1).contains(4))
+    scene.place(4, at: 2)
+    scene.place(5, at: 3)
+    XCTAssertEqual(scene.read(4)[44], 5)
+    for i in 1...12 { scene.read(4 + Double(i) * 0.16, clear: [5], seen: 0) }
+    XCTAssertEqual(scene.read(6)[44], 5)
+    for i in 1...12 { scene.read(6 + Double(i) * 0.16, clear: [5]) }
+    XCTAssertEqual(scene.read(8)[44], -1)
+  }
+
+  func testHeightFromParallax() throws {
+    var fit = HeightFit()
+    var height: Double?
+    let foot = SIMD2<Double>(4.5, 5.5)
+    for i in 0..<12 {
+      let slope = SIMD2<Double>(Double(i) * 0.04, 0.1)
+      height = fit.add(foot - slope * 0.9, slope, at: Double(i) * 0.1)
     }
-    XCTAssertEqual(beeps, 1)
-  }
-
-  func testFlatSquareVetoesGhostAndAlignmentUsesImageEvidence() {
-    var reader = PieceConsensus()
-    let rows = readings([0: 6, 8: 1, 16: 7])
-    var signal = Array(repeating: Float(0), count: 192)
-    signal[7 * 3] = 100
-    signal[7 * 3 + 2] = 35
-    signal[5 * 3 + 1] = 80
-    signal[5 * 3 + 2] = 35
-    for i in 0..<6 { _ = reader.combine(rows, at: Double(i) * 0.32, evidence: signal) }
-    let result = reader.combine(rows, at: 2, evidence: signal)
-    XCTAssertEqual(result.rotation, 1)
-    XCTAssertEqual(result.codes[7], "wK")
-    XCTAssertEqual(result.codes[5], "bP")
-    XCTAssertEqual(result.codes[6], ".")
-    XCTAssertEqual(result.codes[0], ".")
-  }
-
-  func testUnsupportedPieceExpiresToUnknown() {
-    var reader = PieceConsensus()
-    let rows = readings([0: 4])
-    for n in 0..<6 { _ = reader.combine(rows, at: Double(n) * 0.32) }
-    var disputed = rows
-    disputed[0] = Array(repeating: 1.0 / 13.0, count: 13)
-    XCTAssertEqual(reader.combine(disputed, at: 2).codes[0], "wR")
-    for n in 7..<16 { _ = reader.combine(disputed, at: Double(n) * 0.32) }
-    XCTAssertEqual(reader.combine(disputed, at: 5.2).codes[0], "?")
-  }
-
-  func testDuplicateKingsStayUncertain() {
-    var reader = PieceConsensus()
-    let rows = readings([0: 6, 1: 6])
-    var buzzes = 0
-    for n in 0..<16 {
-      let result = reader.combine(rows, at: Double(n) * 0.32)
-      XCTAssertEqual(result.codes[0], "?")
-      XCTAssertEqual(result.codes[1], "?")
-      if result.cue == .buzz { buzzes += 1 }
-    }
-    XCTAssertEqual(buzzes, 1)
+    XCTAssertEqual(try XCTUnwrap(height), 0.9, accuracy: 0.001)
   }
 
   func testTagHoldAndEviction() throws {

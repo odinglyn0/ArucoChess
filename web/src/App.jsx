@@ -12,8 +12,11 @@ import {
   Database,
   Grid2X2,
   KeyRound,
+  List,
   LockKeyhole,
   QrCode,
+  RefreshCw,
+  Trash2,
   ScanLine,
   Smartphone,
   X,
@@ -31,6 +34,7 @@ const pieces = {
 const glyph = { K: "♚", Q: "♛", R: "♜", B: "♝", N: "♞", P: "♟" };
 const modes = {
   track: ["Live board", Grid2X2],
+  assigned: ["Assigned pieces", List],
   calibrate: ["Calibrate", Crosshair],
 };
 const names = ["a8", "h8", "h1", "a1"];
@@ -60,7 +64,8 @@ function Board({ recognition, art = false, dimensions }) {
           rank = 8 - Math.floor(i / 8),
           square = file + rank;
         const value = recognition?.squares?.[i];
-        const score = recognition?.scores?.[i];
+        const id = recognition?.ids?.[i];
+        const held = recognition?.held?.includes?.(i);
         const piece = value && value !== "." && value !== "?" ? value : null;
         const label = piece
           ? (piece[0] === "w" ? "White " : "Black ") + pieces[piece[1]]
@@ -72,7 +77,8 @@ function Board({ recognition, art = false, dimensions }) {
         const title = [
           square,
           label,
-          score != null ? score + "%" : null,
+          id >= 0 ? "#" + id : null,
+          held ? "Last seen" : null,
           dimensions?.cells?.[i]
             ? "≈ " + dimensions.cells[i].join(" × ") + " mm"
             : null,
@@ -84,7 +90,9 @@ function Board({ recognition, art = false, dimensions }) {
             key={i}
             title={title}
             aria-label={title}
-            className={(rank + i) % 2 ? "dark" : "light"}
+            className={
+              ((rank + i) % 2 ? "dark" : "light") + (held ? " held" : "")
+            }
           >
             {i % 8 === 0 && <small>{rank}</small>}
             {rank === 1 && <small className="file">{file.toUpperCase()}</small>}
@@ -184,12 +192,12 @@ function Setup({ run, status, busy, configuring, cancel }) {
           to live positions<span>.</span>
         </h1>
         <p>
-          Point the iPhone at your chessboard. The phone recognises pieces from
-          their appearance. Only the board corners need markers.
+          Point the iPhone at your chessboard. Each piece carries a unique ArUco
+          tag centred on top. Four corner tags locate the board.
         </p>
         <Illustration />
         <div className="caption">
-          <Smartphone size={16} /> Piece recognition runs on your iPhone
+          <Smartphone size={16} /> Tag detection and mapping run on your iPhone
         </div>
       </aside>
       <div className="formpanel">
@@ -497,7 +505,7 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
             ? "Video off · telemetry continues without camera images."
             : feed === "redacted"
               ? frame?.tags?.some((tag) => !tag.held)
-                ? "Only corner markers are visible. Piece recognition runs privately on the phone."
+                ? "Only freshly detected markers are visible."
                 : "No tags in view · choose Grayscale or Colour to see the whole scene."
               : "The entire camera view is being sent."}
       </small>
@@ -572,12 +580,13 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
           ["Corners", (frame?.seen ?? "–") + " / 4"],
           [
             "Angle",
-            frame?.recognition?.angle != null
-              ? frame.recognition.angle + "°"
-              : "–",
+            frame?.fit?.angle != null ? Math.round(frame.fit.angle) + "°" : "–",
           ],
           ["Board", withUnit(frame?.detectionMs, "ms")],
-          ["Pieces", withUnit(frame?.recognition?.ms, "ms")],
+          [
+            "Top tags",
+            frame?.tags?.filter((t) => !t.anchor && !t.held).length ?? "–",
+          ],
         ].map(([k, v]) => (
           <div key={k}>
             <small>{k}</small>
@@ -586,6 +595,186 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
         ))}
       </div>
     </section>
+  );
+}
+
+function AssignedPieces({
+  library,
+  tags,
+  recognition,
+  settings,
+  busy,
+  command,
+}) {
+  const visible = library.filter(({ id }) =>
+    tags.some((t) => t.id === id && !t.held && !t.duplicate),
+  ).length;
+  return (
+    <section className="card assignments">
+      <div className="row">
+        <div>
+          <h3>Assigned pieces</h3>
+          <small>
+            {library.length} saved on iPhone · {visible} visible ·{" "}
+            {settings.family}×{settings.family} dictionary
+          </small>
+        </div>
+        <button
+          className="primary"
+          disabled={busy}
+          onClick={() => command({ type: "mode", mode: "register" })}
+        >
+          <ScanLine /> Register tag
+        </button>
+      </div>
+      {library.length ? (
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Tag</th>
+                <th>Piece</th>
+                <th>Square</th>
+                <th>Read</th>
+                <th>Tag height</th>
+                <th aria-label="Actions" />
+              </tr>
+            </thead>
+            <tbody>
+              {[...library]
+                .sort((a, b) => a.id - b.id)
+                .map(({ id, piece, family, height }) => {
+                  const tag = tags.find((t) => t.id === id && !t.anchor);
+                  const index = recognition?.ids.indexOf(id) ?? -1;
+                  const cell =
+                    index < 0
+                      ? "–"
+                      : "abcdefgh"[index % 8] + (8 - Math.floor(index / 8));
+                  const held = tag?.held || recognition?.held?.includes(index);
+                  const label =
+                    (piece[0] === "w" ? "White " : "Black ") +
+                    pieces[piece[1]].toLowerCase();
+                  return (
+                    <tr key={id}>
+                      <td>
+                        <code>#{id}</code>
+                      </td>
+                      <td>
+                        <div className="piece-name">
+                          <Man value={piece} />
+                          {label}
+                        </div>
+                      </td>
+                      <td>
+                        <b>{cell}</b>
+                      </td>
+                      <td>
+                        {tag?.duplicate
+                          ? "Duplicate ID"
+                          : held
+                            ? "Held"
+                            : tag
+                              ? tag.pixels + " px"
+                              : "Out of view"}
+                      </td>
+                      <td>{height ? "Calibrated" : "Needs sweep"}</td>
+                      <td>
+                        <button
+                          className="text"
+                          aria-label={"Remove tag " + id}
+                          disabled={busy}
+                          onClick={() =>
+                            confirm(
+                              "Remove tag #" + id + " from the iPhone?",
+                            ) && command({ type: "remove", id, family })
+                          }
+                        >
+                          <Trash2 />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p>No pieces assigned yet. Register one unique tag per piece.</p>
+      )}
+      <p>
+        Mount each tag flat and centred on top of its piece. Keep the pieces
+        still and move the iPhone sideways with the board in view. The phone
+        saves each height automatically.
+      </p>
+    </section>
+  );
+}
+
+function Register({ snapshot, command, settings, library }) {
+  const [piece, setPiece] = useState("wP");
+  if (!snapshot)
+    return (
+      <div className="empty">
+        <ScanLine size={60} />
+        <h3>Show one top tag</h3>
+        <p>
+          Hold one piece close to the camera with its marker facing up. The
+          iPhone captures the tag automatically.
+        </p>
+      </div>
+    );
+  const { id, image, bytes, nonce } = snapshot;
+  return (
+    <>
+      <div className="row">
+        <h3>Tag #{id}</h3>
+        <button
+          className="text"
+          onClick={() => command({ type: "mode", mode: "register" })}
+        >
+          <RefreshCw />
+          Retake
+        </button>
+      </div>
+      <div className="capture">
+        <img src={"data:image/png;base64," + image} alt="Rectified marker" />
+        <div>
+          <small>
+            DICT_{settings.family}X{settings.family}_100
+          </small>
+          <h3>
+            {bytes
+              .map((n) => n.toString(16).padStart(2, "0"))
+              .join(" ")
+              .toUpperCase()}
+          </h3>
+          <code>{bytes.join(" · ")}</code>
+        </div>
+      </div>
+      <div className="picker">
+        {["w", "b"].flatMap((color) =>
+          Object.keys(pieces).map((key) => (
+            <button
+              key={color + key}
+              className={piece === color + key ? "selected" : ""}
+              onClick={() => setPiece(color + key)}
+            >
+              <Man value={color + key} />
+            </button>
+          )),
+        )}
+      </div>
+      <button
+        className="primary full"
+        onClick={() =>
+          command({ type: "assign", id, family: settings.family, nonce, piece })
+        }
+      >
+        {library.some((p) => p.id === id) ? "Replace with" : "Save"}{" "}
+        {piece[0] === "w" ? "white" : "black"} {pieces[piece[1]].toLowerCase()}{" "}
+        on iPhone
+      </button>
+    </>
   );
 }
 
@@ -809,7 +998,14 @@ function Measurements({ current, history, fit, held }) {
 }
 
 function Live({ status, frame, image, command, busy }) {
-  const { settings, mode, logs, error } = status.report;
+  const {
+    settings,
+    mode,
+    logs,
+    error,
+    snapshot,
+    pieces: all = [],
+  } = status.report;
   const [overlay, setOverlay] = useState(true);
   const [history, setHistory] = useState([]);
   const signature = [status.sid, settings.family, ...settings.anchors].join(
@@ -832,21 +1028,22 @@ function Live({ status, frame, image, command, busy }) {
       return [...old.slice(-7), current];
     });
   }, [signature, current]);
-  const [saved, setSaved] = useState(null);
-  const incoming = frame?.recognition;
-  useEffect(() => {
-    if (mode !== "track") {
-      setSaved(null);
-    } else if (incoming?.squares?.length === 64 && incoming.status === "observed") {
-      setSaved({ signature, reading: incoming });
-    }
-  }, [incoming, mode, signature]);
-  const recognition =
-    incoming?.squares?.length === 64 || saved?.signature !== signature
-      ? incoming
-      : { ...saved.reading, status: "held", reason: "searching" };
-  const frozen = recognition?.status === "held";
-  const reading = recognition?.squares?.length === 64;
+  const tags = frame?.tags ?? [];
+  const library = all.filter((p) => p.family === settings.family);
+  const recognition = frame?.recognition?.ids ? frame.recognition : null;
+  const registering = mode === "register";
+  const [assigned, setAssigned] = useState(registering);
+  const page =
+    mode === "calibrate"
+      ? mode
+      : registering || assigned
+        ? "assigned"
+        : "track";
+  const smallest = Math.min(
+    ...tags
+      .filter((t) => !t.anchor && !t.held && t.pixels > 0)
+      .map((t) => t.pixels),
+  );
   const calibrated = !!frame?.grid?.length;
   return (
     <>
@@ -855,10 +1052,12 @@ function Live({ status, frame, image, command, busy }) {
           <button
             key={key}
             disabled={busy}
-            className={mode === key ? "active" : ""}
+            className={page === key ? "active" : ""}
+            aria-pressed={page === key}
             onClick={() => {
-              if (key !== "calibrate" || mode !== key)
-                command({ type: "mode", mode: key });
+              setAssigned(key === "assigned");
+              const next = key === "assigned" ? "track" : key;
+              if (next !== mode) command({ type: "mode", mode: next });
             }}
           >
             <Icon />
@@ -867,92 +1066,129 @@ function Live({ status, frame, image, command, busy }) {
         ))}
       </nav>
       {error && <div className="notice">{error}</div>}
-      <div className="workspace">
-        <div>
-          <Feed
-            {...{ frame, image, overlay, setOverlay, command, busy }}
-            report={status.report}
-          />
-          <Measurements
-            current={current}
-            history={history}
-            fit={frame?.fit}
-            held={frame?.gridHeld}
-          />
-          <DeviceLog key={status.sid} sid={status.sid} logs={logs} />
-        </div>
-        <div>
-          <fieldset className={mode === "track" ? "card position" : "card"} disabled={busy}>
-            {mode === "calibrate" ? (
-              <GuidedCorners
-                settings={settings}
-                frame={frame}
-                command={command}
-                scan={
-                  frame?.calibration &&
-                  frame.seq >= (status.report.latest?.seq ?? 0)
-                    ? frame.calibration
-                    : status.report.calibration
-                }
+      {page === "assigned" && !registering ? (
+        <AssignedPieces
+          {...{ library, tags, recognition, settings, busy, command }}
+        />
+      ) : (
+        <div className="workspace">
+          <div>
+            <Feed
+              {...{ frame, image, overlay, setOverlay, command, busy }}
+              report={status.report}
+            />
+            {!registering && (
+              <Measurements
+                current={current}
+                history={history}
+                fit={frame?.fit}
+                held={frame?.gridHeld}
               />
-            ) : (
-              <>
-                <div className="row">
-                  <h3>Board position</h3>
-                  <span className="badge">
-                    {frozen
-                      ? "Last confirmed"
-                      : reading
-                      ? recognition.count + " pieces"
-                      : recognition?.status === "cooling"
-                        ? "Cooling down"
-                        : calibrated
-                          ? "Reading"
-                          : "Finding board"}
-                  </span>
-                </div>
-                <Board
-                  recognition={recognition}
-                  dimensions={current ?? history.at(-1)}
-                />
-                <div className="recognition-state">
-                  {frozen ? (
-                    <>
-                      <span>Holding the last confirmed position</span>
-                      <small>
-                        {recognition.reason === "cooling"
-                          ? "Waiting for the iPhone to cool down"
-                          : recognition.reason === "reading"
-                            ? "Checking the new view"
-                            : "Bring the full board back into view"}
-                      </small>
-                    </>
-                  ) : reading ? (
-                    <>
-                      <span>
-                        {[
-                          recognition.held ? recognition.held + " held" : "",
-                          recognition.unknown ? recognition.unknown + " uncertain" : "",
-                        ].filter(Boolean).join(" · ") || "All 64 squares confirmed"}
-                      </span>
-                      <small>
-                        ChessQ Lite · {recognition.angle}° above board ·{" "}
-                        {recognition.ms} ms
-                      </small>
-                    </>
-                  ) : (
-                    <span>
-                      {recognition?.frames
-                        ? "Confirming the position across frames…"
-                        : "Keep the whole board and corner markers in view."}
-                    </span>
-                  )}
-                </div>
-              </>
             )}
-          </fieldset>
+            <DeviceLog key={status.sid} sid={status.sid} logs={logs} />
+          </div>
+          <div>
+            <fieldset
+              className={mode !== "calibrate" ? "card position" : "card"}
+              disabled={busy}
+            >
+              {mode === "calibrate" ? (
+                <GuidedCorners
+                  settings={settings}
+                  frame={frame}
+                  command={command}
+                  scan={
+                    frame?.calibration &&
+                    frame.seq >= (status.report.latest?.seq ?? 0)
+                      ? frame.calibration
+                      : status.report.calibration
+                  }
+                />
+              ) : registering ? (
+                <>
+                  <div className="row">
+                    <h3>Register tag</h3>
+                    <button
+                      className="text"
+                      onClick={() => command({ type: "mode", mode: "track" })}
+                    >
+                      Back to pieces
+                    </button>
+                  </div>
+                  <div className="tag-scan">
+                    {status.report.feed === "blank" ? (
+                      <p>
+                        Select Tags only to capture a marker without showing the
+                        room.
+                      </p>
+                    ) : (
+                      <Register {...{ snapshot, command, settings, library }} />
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="row">
+                    <h3>Board position</h3>
+                    <span className="badge">
+                      {!calibrated
+                        ? "Finding board"
+                        : (recognition?.count ?? 0) + " placed"}
+                    </span>
+                  </div>
+                  <Board
+                    recognition={recognition}
+                    dimensions={current ?? history.at(-1)}
+                  />
+                  <div className="recognition-state">
+                    {!calibrated ? (
+                      <span>Keep the board and corner markers in view.</span>
+                    ) : (
+                      <>
+                        {recognition?.learning > 0 && (
+                          <span>
+                            Keep the pieces still and move the phone sideways to
+                            learn {recognition.learning} tag heights.
+                          </span>
+                        )}
+                        {recognition?.unassigned > 0 && (
+                          <span>
+                            {recognition.unassigned} unassigned · open Assigned
+                            pieces
+                          </span>
+                        )}
+                        {recognition?.duplicates > 0 && (
+                          <span>
+                            Duplicate IDs · give every piece a different tag
+                          </span>
+                        )}
+                        {recognition?.conflicts > 0 && (
+                          <span>
+                            Multiple tags on one square · check placement
+                          </span>
+                        )}
+                        {recognition?.held?.length > 0 && (
+                          <span>{recognition.held.length} last seen</span>
+                        )}
+                        <small>
+                          {Number.isFinite(smallest)
+                            ? "Smallest visible tag · " +
+                              smallest +
+                              " px" +
+                              (smallest < 24
+                                ? " · move closer for a clearer read"
+                                : "")
+                            : "Waiting for top tags"}
+                        </small>
+                      </>
+                    )}
+                  </div>
+                </>
+              )}
+            </fieldset>
+          </div>
         </div>
-      </div>
+      )}
     </>
   );
 }

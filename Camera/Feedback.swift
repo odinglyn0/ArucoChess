@@ -15,6 +15,50 @@ struct DropChirp {
   }
 }
 
+struct ReadFeedback {
+  private var previous = Set<Int>()
+  private var failedSince: Double?
+  private var warned = false
+  private var captured = false
+
+  mutating func update(
+    mode: String, snapshot: Bool, recognition: [String: Any]?, library: Library, now: Double
+  ) -> Cue? {
+    guard library.settings.sound != false else { return nil }
+    if mode == "register" {
+      if snapshot {
+        guard !captured else { return nil }
+        captured = true
+        return .beep
+      }
+      return miss(now, after: 2)
+    }
+    guard mode == "track" else { return nil }
+    guard let recognition, let ids = recognition["ids"] as? [Int] else { return nil }
+    let placed = Set(ids.filter { $0 >= 0 })
+    let added = !placed.isSubset(of: previous)
+    previous = placed
+    if added {
+      failedSince = nil
+      warned = false
+      return .beep
+    }
+    if (recognition["unknown"] as? Int ?? 0) > 0 || (recognition["learning"] as? Int ?? 0) > 0 {
+      return miss(now, after: 2)
+    }
+    failedSince = nil
+    warned = false
+    return nil
+  }
+
+  private mutating func miss(_ now: Double, after delay: Double) -> Cue? {
+    if failedSince == nil { failedSince = now }
+    guard !warned, let start = failedSince, now - start >= delay else { return nil }
+    warned = true
+    return .buzz
+  }
+}
+
 final class MediaFeedback {
   private var drops = DropChirp()
   private let engine = AVAudioEngine()

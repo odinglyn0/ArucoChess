@@ -1,6 +1,6 @@
 # Aruco Chess
 
-An iPhone detects four ArUco corner markers, estimates the grid and recognises unmarked chess pieces on the device. A React dashboard on the Mac changes modes and displays results. Both devices connect independently to a hosted Supabase project.
+An iPhone detects four ArUco corner markers, estimates the grid and tracks ArUco tags on top of chess pieces on the device. A React dashboard on the Mac changes modes and displays results. Both devices connect independently to a hosted Supabase project.
 
 ## Run the dashboard
 
@@ -22,12 +22,9 @@ Install Xcode 26 or newer and XcodeGen. The minimum deployment target is iOS 17.
 
 ```sh
 brew install xcodegen
-python3 tools/prepare_chessq.py
 xcodegen generate
 open ArucoChess.xcodeproj
 ```
-
-The preparation script downloads a pinned [ChessQ Lite V6 Core ML model](https://huggingface.co/joelseytre/chessq-lite/blob/main/COREML.md), checks its SHA-256 and extracts it into Models. The weights by Joël Seytre are licensed for noncommercial use under [PolyForm Noncommercial 1.0.0](Camera/Licenses/ChessQ-LICENSE.txt). The app bundles the [required notice](Camera/Licenses/ChessQ-NOTICE.txt) and [DINOv2 licence](Camera/Licenses/ChessQ-LICENSE-DINOv2.txt).
 
 Choose the ArucoChess target, enable automatic signing and select your Apple team. Pick a unique bundle identifier if needed. For first-time wireless pairing, use Xcode 27 and an iPhone on iOS 27 or later. Open Device Hub, choose **+ → Pair Nearby Device → iPhone** and follow the prompts on both devices on the same Wi-Fi. See [Apple’s pairing instructions](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub/). Once paired, select the iPhone as the run destination and run the app.
 
@@ -35,16 +32,16 @@ Choose the ArucoChess target, enable automatic signing and select your Apple tea
 2. The app immediately scans with the message **Point at QR code.** A valid previous lease resumes automatically. Otherwise, point the camera at the dashboard. Capture starts as soon as the pairing succeeds. Only scan codes from your own dashboard and keep the code private. Anyone with a copy can read that session’s broadcast.
 3. Choose **Calibrate → Top left**. Centre one tag in the dashed rectangle. Hold it there for at least 650 ms and the automatically selected stable frame count, or press **Done** on the phone or dashboard to accept a fresh detection sooner. Each beep advances to the next corner. From White’s side the order is top left (a8, default 90), top right (h8, 91), bottom left (a1, 93), bottom right (h1, 92). The default dictionary is DICT_4X4_100. Duplicate and reused corner IDs are excluded. All four IDs are committed together to the phone’s SQLite database. Cancelling leaves the last saved set intact.
 4. Bring the entire board into view and choose **Live board**. The four marker centres supply an initial estimate. For precision, the camera needs a clear view of the checker pattern at least once. The phone measures 49 inner intersections in the background to learn the offsets of all 16 marker corners. It can also learn tag shapes directly from four visible corners. With three markers visible it reuses those shapes, or estimates the board pose from camera intrinsics and the three centres. It checks candidate poses against the shape and size of the three rectified marker squares. After seeing all four markers together, it can recover a two-marker pose using eight measured marker corners and planar pose estimation. That recovery requires image support from the grid. Motion from ARKit, the gyro and the accelerometer triggers refinement. Optical flow can bridge brief gaps. The app can only estimate the playing area from marker centres when the actual grid has never been visible.
-5. Point the camera at the pieces with the entire playing area in frame. The camera overlay labels files A–H and ranks 1–8 and marks the projected centre of every square. The digital board uses the same coordinates. Hover over a square for its label, classification and available measurements.
+5. Open **Assigned pieces → Register tag**. With the preview enabled, show one unique tag at a time. Check the enlarged image, ID and bytes, then assign its colour and piece type. Return to **Live board** with the whole playing area in view. The camera overlay labels files A–H and ranks 1–8 and marks the projected centre of every square. The digital board uses the same coordinates. Hover over a square for its label, classification and available measurements.
 6. The app keeps the display awake in the foreground. Backgrounding pauses capture. Returning while the lease is valid resumes automatically. **End Session** deletes the local ticket and requests revocation. The phone returns to the scanner and a fresh code appears automatically on the dashboard.
 
-Use diffuse light and flat corner markers with white margins. Keep all four markers fixed in the board plane. View the playing surface from above or at an angle that separates the piece profiles. No piece tags or registration are needed.
+Use diffuse light and flat corner markers with white margins. Keep all four markers fixed in the board plane. Centre a unique, flat tag on top of each piece with the white margin intact. Use the same dictionary as the corners and reserve the four corner IDs. Aim for at least 24 camera pixels across the shortest tag edge. Smaller tags may be intermittent.
 
-## Piece recognition
+## Piece tracking
 
-The iPhone uses camera intrinsics and grid geometry to estimate the viewing angle, orient the board and leave more room around tall pieces at lower elevations. A background worker processes a 644 × 644 RGB crop from the original camera buffer. The crop preserves perspective. The network predicts an empty square or one of twelve pieces at each of 64 positions, ordered from a8 to h1. The dashboard receives classifications even when the preview is blank or masked.
+Sweep the phone sideways while the board and pieces stay still. The phone uses camera intrinsics and multiple views of each tag to estimate its height above the board. It stores heights with assignments in SQLite. Re-register a tag after remounting it at a different height. Changing the corner layout resets the heights. Until a height is known, the tracker only places a piece when the range of plausible heights projects to one square. It can narrow that range using calibrated pieces of the same type.
 
-The phone weights up to six recent readings by grid support, motion and tracking method. Initial display requires at least 1.15 seconds of observations and agreement on 40 or more squares. The four corner IDs define the axes. To resist flips, the phone compares four orientations against local contrast and texture measured inside each projected square and the previously confirmed piece locations. Flat areas can veto spurious detections. In overhead views a clear discrepancy between local contrast and the predicted piece colour can flag a square as uncertain. Ordinary moves with consistent piece geometry can update both squares together. Other changes need 2.5 seconds of sustained agreement, increasing to four seconds for a larger rearrangement. Unknown squares use question marks. Disputed pieces retain their last confirmed values briefly. After 2.4 seconds of sustained disagreement within a visible board they can revert to uncertain. If tracking is lost, the dashboard marks the board as held until reacquisition. The position is scoped to the current session and calibration. The phone discards stale results after large movements and throttles inference under thermal pressure. Inference is serial. A system memory warning triggers model release and a cooldown. The reader also checks for at least 600 MB of available process memory before starting inference. This reduces risk but cannot guarantee the OS will keep the app alive. A confidence score is a model estimate. Reflections, occlusion, extreme angles, unusual pieces and ambiguous orientation can all produce wrong positions. The app does not infer legal move history.
+The phone requires repeated reads to confirm a new position. A missed read or temporary loss of the grid keeps the last confirmed square. A dimmed piece indicates a stale position. Confirmation on another square moves a piece atomically. A replacement can displace an unseen piece. Sustained off-board reads or a clear low-contrast area where the tag should be can remove a piece. Glare, occlusion and patterned backgrounds can delay removal. A question mark indicates conflicting positions. The app does not infer legal move history.
 
 ## Camera and stream
 
@@ -54,7 +51,7 @@ Above **End Session** the phone plots a scrolling 20-second graph of Supabase Re
 
 ## Detection sounds
 
-The phone plays a short high beep at full app gain when it accepts a corner or recognises a new piece on a square. A lower buzz sounds once after two seconds of uncertain readings. A high descending chirp indicates dropped video at most once per clock minute. The allowance resets at the next minute boundary. The log and drop counter still record every drop. A five-note motor-like startup cue plays after all corners are visible and the first mesh correction has been stable for three observations. It suppresses drop chirps during playback. Use the iPhone media volume to set loudness. Playback follows the active output route, including headphones.
+The phone plays a short high beep at full app gain when it accepts a corner, captures a tag or confirms a newly placed piece. A lower buzz sounds once after two seconds of uncertain readings. A high descending chirp indicates dropped video at most once per clock minute. The allowance resets at the next minute boundary. The log and drop counter still record every drop. A five-note motor-like startup cue plays after all corners are visible and the first mesh correction has been stable for three observations. It suppresses drop chirps during playback. Use the iPhone media volume to set loudness. Playback follows the active output route, including headphones.
 
 ## Transport and data lifetime
 

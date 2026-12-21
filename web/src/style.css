@@ -38,6 +38,7 @@ button,
 a,
 .sql,
 nav,
+.piece-name,
 .check,
 h3,
 .kicker {
@@ -417,6 +418,7 @@ nav .active {
   height: 100%;
 }
 .stats,
+.picker,
 .fields {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -525,6 +527,97 @@ pre {
   background: #eff6ed;
   border-radius: 20px;
   padding: 5px 10px;
+}
+.assignments .row {
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.assignments small {
+  display: block;
+  margin-top: 6px;
+}
+.table-scroll {
+  overflow-x: auto;
+  margin-top: 24px;
+}
+.assignments table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  white-space: nowrap;
+  font-size: 14px;
+}
+.assignments th,
+.assignments td {
+  border-bottom: 1px solid var(--line);
+  padding: 10px 12px;
+}
+.assignments th {
+  color: var(--muted);
+  font-weight: 500;
+}
+.assignments td:last-child {
+  text-align: right;
+}
+.assignments p {
+  max-width: 70ch;
+  margin: 20px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+.piece-name .man {
+  width: 1.2em;
+}
+.empty {
+  text-align: center;
+  padding: 35px 10px;
+  color: var(--green);
+}
+.empty h3 {
+  justify-content: center;
+  margin-top: 14px;
+}
+.capture {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  background: #f2f4ee;
+  padding: 18px;
+  border-radius: 12px;
+  margin: 16px 0;
+}
+.capture img {
+  width: 47%;
+  border: 10px solid white;
+}
+.capture h3 {
+  font:
+    600 19px ui-monospace,
+    monospace;
+  margin: 8px 0;
+}
+.picker {
+  grid-template-columns: repeat(6, 1fr);
+  gap: 5px;
+}
+.picker button {
+  padding: 7px 0;
+  background: #eff2ed;
+  border: 1px solid transparent;
+}
+.picker .selected {
+  background: #deefc9;
+  border-color: var(--green);
+}
+
+.tag-scan {
+  border: 0;
+  min-width: 0;
+  padding: 14px 0 0;
+  margin: 0;
+}
+.chess .held .man {
+  opacity: 0.45;
 }
 @media (min-width: 851px) {
   .workspace .position {

@@ -5,7 +5,7 @@ import SQLite3
 struct Settings: Codable, Equatable {
   var family = 4
   var anchors = [90, 91, 92, 93]
-  var minPixels = 16
+  var minPixels = 9
   var refine = true
   var fps = 15
   var width = 960
@@ -33,14 +33,23 @@ struct Settings: Codable, Equatable {
   }
 }
 
+struct Piece: Codable {
+  let family: Int
+  let id: Int
+  let piece: String
+  var height: Double? = nil
+}
+
 struct Library: Codable {
   var settings = Settings()
+  var pieces: [Piece] = []
 }
 
 enum BoardError: String, Error {
   case lighting = "Lighting unavailable. Check camera access and phone temperature."
   case storage = "Could not read or write the phone database"
   case invalid = "Invalid command or configuration"
+  case reserved = "An assigned tag cannot be a corner"
   case stale = "Capture changed. Scan the tag again"
 }
 
@@ -61,24 +70,40 @@ final class Database {
     var stmt: OpaquePointer?
     guard
       sqlite3_prepare_v2(
-        db, "SELECT data FROM board WHERE id IN (1,2) ORDER BY id DESC LIMIT 1", -1, &stmt, nil)
+        db, "SELECT id,data FROM board WHERE id IN (1,2,3) ORDER BY id DESC", -1, &stmt, nil)
         == SQLITE_OK
     else { throw BoardError.storage }
     defer { sqlite3_finalize(stmt) }
-    let status = sqlite3_step(stmt)
-    if status == SQLITE_DONE { return Library() }
-    guard status == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 0) else {
-      throw BoardError.storage
+    var settings: Settings?
+    var pieces = [Piece]()
+    while true {
+      let status = sqlite3_step(stmt)
+      if status == SQLITE_DONE { break }
+      guard status == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 1) else {
+        throw BoardError.storage
+      }
+      let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 1)))
+      switch sqlite3_column_int(stmt, 0) {
+      case 3: return try JSONDecoder().decode(Library.self, from: data)
+      case 2:
+        struct CameraOnly: Decodable { let settings: Settings }
+        settings = try JSONDecoder().decode(CameraOnly.self, from: data).settings
+      default:
+        let original = try JSONDecoder().decode(Library.self, from: data)
+        settings = settings ?? original.settings
+        pieces = original.pieces
+      }
     }
-    let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
-    return try JSONDecoder().decode(Library.self, from: data)
+    let active = settings ?? Settings()
+    pieces.removeAll { $0.family == active.family && active.anchors.contains($0.id) }
+    return Library(settings: active, pieces: pieces)
   }
 
   func write(_ value: Library) throws {
     let data = try JSONEncoder().encode(value)
     var stmt: OpaquePointer?
     guard
-      sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO board VALUES (2,?)", -1, &stmt, nil)
+      sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO board VALUES (3,?)", -1, &stmt, nil)
         == SQLITE_OK
     else { throw BoardError.storage }
     defer { sqlite3_finalize(stmt) }
@@ -148,6 +173,10 @@ struct CornerScan: Equatable {
       return false
     }
     let settings = library.settings
+    guard !library.pieces.contains(where: { $0.family == settings.family && $0.id == id }) else {
+      clear("Tag #\(id) is assigned to a piece")
+      return false
+    }
     if candidate != id || now - last > max(0.35, 1.6 / Double(settings.fps)) {
       count = 0
       first = now
@@ -177,9 +206,11 @@ final class Board {
   private let db: Database
   private(set) var library: Library
   private(set) var mode = "track"
+  private(set) var snapshot: [String: Any]?
   private(set) var scan = CornerScan()
   var onCorner: (Int, Int) -> Void = { _, _ in }
   private var history = TagHistory()
+  private var tops = TopTags()
   private var proposedFamily = 0
   private var familyVotes = 0
   private var lastTune = -Double.infinity
@@ -187,6 +218,9 @@ final class Board {
   private var stableIntervals = 0
   private var nextIncrease = 0.0
   private var budget = 2
+  private var lastSeen = 0.0
+  private var last: Int?
+  private var count = 0
   private(set) var detector = Detector()
 
   private func capture(step: String, id: Int, now: Double) throws {
@@ -196,6 +230,7 @@ final class Board {
     try next.accept(step: step, id: id, now: now, fps: library.settings.fps)
     if next.complete {
       var saved = library
+      for i in saved.pieces.indices { saved.pieces[i].height = nil }
       saved.settings.anchors = next.ids.compactMap { $0 }
       guard saved.settings.valid else { throw BoardError.invalid }
       try db.write(saved)
@@ -215,7 +250,11 @@ final class Board {
   init(_ database: Database) throws {
     db = database
     library = try db.read()
-    if library.settings.anchors == [96, 97, 98, 99] && library.settings.holdMs == nil {
+    if library.settings.anchors == [96, 97, 98, 99] && library.settings.holdMs == nil
+      && !library.pieces.contains(where: {
+        $0.family == library.settings.family && (90...93).contains($0.id)
+      })
+    {
       library.settings.anchors = [90, 91, 92, 93]
       library.settings.holdMs = 450
       try db.write(library)
@@ -228,8 +267,12 @@ final class Board {
     library.settings.video = old.video
   }
 
-  func resetCapture() {
+  func resetCapture(clearBoard: Bool = true) {
     history = TagHistory()
+    if clearBoard { tops = TopTags() }
+    snapshot = nil
+    last = nil
+    count = 0
   }
 
   func setVideo(_ enabled: Bool) throws {
@@ -241,14 +284,16 @@ final class Board {
   }
 
   func command(_ cmd: [String: Any]) throws {
+    var next = library
+    let config = library.settings
     switch cmd["type"] as? String {
     case "mode":
       guard let name = cmd["mode"] as? String,
-        ["track", "calibrate"].contains(name)
+        ["track", "register", "calibrate"].contains(name)
       else { throw BoardError.invalid }
       scan = CornerScan()
       mode = name
-      resetCapture()
+      resetCapture(clearBoard: false)
       return
     case "corner":
       guard mode == "calibrate", let slot = cmd["index"] as? Int, CornerScan.order.contains(slot)
@@ -261,8 +306,29 @@ final class Board {
       }
       try capture(step: step, id: id, now: ProcessInfo.processInfo.systemUptime)
       return
+    case "assign", "remove":
+      guard let id = cmd["id"] as? Int, (0...99).contains(id),
+        cmd["family"] as? Int == config.family
+      else { throw BoardError.invalid }
+      next.pieces.removeAll { $0.id == id && $0.family == config.family }
+      if cmd["type"] as? String == "assign" {
+        guard !config.anchors.contains(id), mode == "register", snapshot?["id"] as? Int == id,
+          let nonce = snapshot?["nonce"] as? String,
+          cmd["nonce"] as? String == nonce
+        else { throw BoardError.stale }
+        guard let name = cmd["piece"] as? String,
+          ["wK", "wQ", "wR", "wB", "wN", "wP", "bK", "bQ", "bR", "bB", "bN", "bP"].contains(name)
+        else { throw BoardError.invalid }
+        next.pieces.append(Piece(family: config.family, id: id, piece: name))
+      }
     default: throw BoardError.invalid
     }
+    try db.write(next)
+    library = next
+    scan = CornerScan()
+    if let id = cmd["id"] as? Int { tops.forget(id) }
+    resetCapture(clearBoard: false)
+    if cmd["type"] as? String == "assign" { mode = "track" }
   }
 
   func adapt(
@@ -300,7 +366,7 @@ final class Board {
         corners[1][1].doubleValue - corners[0][1].doubleValue)
     }
     let small = widths.min() ?? 20
-    tuned.minPixels = small < 28 ? 8 : small < 60 ? 12 : 16
+    tuned.minPixels = small < 28 ? 8 : 9
     tuned.refine = !hot || small < 32
     tuned.fps = hot ? 6 : [8, 10, 15, 15, 30][budget]
     tuned.width = [480, 640, 960, 1280, 1600][budget]
@@ -325,15 +391,23 @@ final class Board {
 
     let settings = library.settings
     let hold = Double(settings.holdMs ?? 450) / 1000
+    let scanning = mode == "register" && settings.video && snapshot == nil
+    var heights = [Int: Double]()
+    if mode == "track" {
+      for piece in library.pieces where piece.family == settings.family {
+        heights[piece.id] = piece.height ?? 0
+      }
+    }
     var result = detector.observe(
       buffer,
       settings: settings.detector.merging(motion) { _, new in new }.merging([
-        "time": now, "scanning": mode == "calibrate" && scan.index != nil,
+        "time": now, "heights": heights, "watch": tops.watch,
       ]) {
         _, new in new
-      })
+      }, capture: scanning && count + 1 >= settings.stableFrames)
     if let proposal = result.removeValue(forKey: "alternativeFamily") as? Int,
-      !scan.ids.contains(where: { $0 != nil })
+      snapshot == nil, !scan.ids.contains(where: { $0 != nil }),
+      !library.pieces.contains(where: { $0.family == proposal && settings.anchors.contains($0.id) })
     {
       familyVotes = proposedFamily == proposal ? familyVotes + 1 : 1
       proposedFamily = proposal
@@ -352,6 +426,35 @@ final class Board {
       } catch {
         if let slot = scan.index { scan.select(slot) }
         result["calibrationError"] = "Could not save corner tags"
+      }
+    }
+    if scanning {
+      let ids = tags.filter { $0["anchor"] as? Bool == false }.compactMap { $0["id"] as? Int }
+      let candidate = ids.count == 1 ? ids.first : nil
+      if let candidate {
+        count = candidate == last ? count + 1 : 1
+        lastSeen = now
+        last = candidate
+      } else if !ids.isEmpty || now - lastSeen > hold {
+        count = 0
+        last = nil
+      }
+      if count >= settings.stableFrames,
+        var snap = result.removeValue(forKey: "snapshot") as? [String: Any]
+      {
+        snap["nonce"] = UUID().uuidString
+        snapshot = snap
+      }
+    }
+    result.removeValue(forKey: "snapshot")
+    if mode == "track" {
+      var updates = library
+      let learned = tops.update(&result, library: &updates, now: now)
+      if learned {
+        do {
+          try db.write(updates)
+          library = updates
+        } catch { result["calibrationError"] = "Could not save tag heights" }
       }
     }
     if hold > 0 { history.smooth(&result, at: now, hold: hold) }
