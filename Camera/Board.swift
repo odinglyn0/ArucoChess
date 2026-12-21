@@ -4,9 +4,7 @@ import SQLite3
 
 struct Settings: Codable, Equatable {
   var family = 4
-  var anchors = [96, 97, 98, 99]
-  var offsetMM = 0.0
-  var squareMM = 50.0
+  var anchors = [90, 91, 92, 93]
   var minPixels = 16
   var refine = true
   var fps = 15
@@ -16,18 +14,20 @@ struct Settings: Codable, Equatable {
   var video = true
   var sound: Bool? = true
   var stableFrames = 3
+  var holdMs: Int? = 450
 
   var valid: Bool {
     (4...6).contains(family) && anchors.count == 4 && Set(anchors).count == 4
-      && anchors.allSatisfy { (0...99).contains($0) } && (10...150).contains(squareMM)
-      && (-0.5 * squareMM...2 * squareMM).contains(offsetMM) && (8...200).contains(minPixels)
+      && anchors.allSatisfy { (0...99).contains($0) }
+      && (8...200).contains(minPixels)
       && (1...30).contains(fps) && (320...1920).contains(width) && (0.5...100).contains(mbps)
       && (15...95).contains(quality) && (1...15).contains(stableFrames)
+      && (0...2000).contains(holdMs ?? 450)
   }
 
   var detector: [String: Any] {
     [
-      "family": family, "anchors": anchors, "offsetMM": offsetMM, "squareMM": squareMM,
+      "family": family, "anchors": anchors,
       "minPixels": minPixels, "refine": refine,
     ]
   }
@@ -45,6 +45,7 @@ struct Library: Codable {
 }
 
 enum BoardError: String, Error {
+  case lighting = "Lighting unavailable. Check camera access and phone temperature."
   case storage = "Could not read or write the phone database"
   case invalid = "Invalid command or configuration"
   case reserved = "An assigned tag cannot be a corner"
@@ -97,22 +98,143 @@ final class Database {
   }
 }
 
+struct CornerScan: Equatable {
+  static let order = [0, 1, 3, 2]
+  static let labels = ["Top left", "Top right", "Bottom right", "Bottom left"]
+  private(set) var ids = [Int?](repeating: nil, count: 4)
+  private(set) var index: Int?
+  private(set) var step = UUID().uuidString
+  private(set) var candidate: Int?
+  private(set) var message = "Select a corner to begin"
+  private var first = 0.0
+  private var last = 0.0
+  private var count = 0
+
+  var complete: Bool { ids.allSatisfy { $0 != nil } }
+  var state: [String: Any] {
+    var values: [String: Any] = [
+      "ids": ids.map { $0 as Any? ?? NSNull() }, "step": step,
+      "message": message, "complete": complete,
+    ]
+    values["index"] = index
+    values["candidate"] = candidate
+    return values
+  }
+
+  mutating func select(_ slot: Int) {
+    if complete { self = CornerScan() }
+    ids[slot] = nil
+    index = slot
+    step = UUID().uuidString
+    clear("Centre one corner tag")
+  }
+
+  private mutating func clear(_ reason: String) {
+    candidate = nil
+    count = 0
+    message = reason
+  }
+
+  mutating func read(_ tags: [[String: Any]], library: Library, now: Double) -> Bool {
+    guard index != nil else { return false }
+    let centred = tags.filter { tag in
+      guard tag["held"] as? Bool != true, let point = tag["focus"] as? [NSNumber], point.count == 2
+      else { return false }
+      return point.allSatisfy { abs($0.doubleValue - 0.5) <= 0.22 }
+    }
+    guard centred.count == 1, let tag = centred.first, tag["duplicate"] as? Bool != true,
+      let id = tag["id"] as? Int, (0...99).contains(id)
+    else {
+      clear(centred.isEmpty ? "Centre one corner tag" : "Show just one unique tag")
+      return false
+    }
+    guard !ids.contains(id) else {
+      clear("Already scanned #\(id) · move to the next corner")
+      return false
+    }
+    let settings = library.settings
+    guard !library.pieces.contains(where: { $0.family == settings.family && $0.id == id }) else {
+      clear("Tag #\(id) is assigned to a piece")
+      return false
+    }
+    if candidate != id || now - last > max(0.35, 1.6 / Double(settings.fps)) {
+      count = 0
+      first = now
+    }
+    last = now
+    count += 1
+    candidate = id
+    message = "Hold steady · #\(id)"
+    return count >= max(2, settings.stableFrames) && now - first >= 0.65
+  }
+
+  mutating func accept(step: String, id: Int, now: Double, fps: Int) throws {
+    guard let index, self.step == step, candidate == id, now >= last,
+      now - last < max(0.4, 1.5 / Double(fps))
+    else { throw BoardError.stale }
+    ids[index] = id
+    if let next = Self.order.first(where: { ids[$0] == nil }) {
+      select(next)
+    } else {
+      self.index = nil
+      clear("All four corners saved")
+    }
+  }
+}
+
 final class Board {
   private let db: Database
   private(set) var library: Library
   private(set) var mode = "track"
   private(set) var snapshot: [String: Any]?
+  private(set) var scan = CornerScan()
+  var onCorner: (Int, Int) -> Void = { _, _ in }
+  private var history = TagHistory()
+  private var lastSeen = 0.0
   private var last: Int?
   private var count = 0
-  let detector = Detector()
+  private(set) var detector = Detector()
+
+  private func capture(step: String, id: Int, now: Double) throws {
+    if scan.step != step && scan.ids.contains(id) { return }
+    guard mode == "calibrate", let slot = scan.index else { throw BoardError.stale }
+    var next = scan
+    try next.accept(step: step, id: id, now: now, fps: library.settings.fps)
+    if next.complete {
+      var saved = library
+      saved.settings.anchors = next.ids.compactMap { $0 }
+      guard saved.settings.valid else { throw BoardError.invalid }
+      try db.write(saved)
+      library = saved
+      resetTracking()
+    }
+    scan = next
+    onCorner(slot, id)
+  }
+
+  func resetTracking() {
+    scan = CornerScan()
+    detector = Detector()
+    resetCapture()
+  }
 
   init(_ database: Database) throws {
     db = database
     library = try db.read()
+    if library.settings.anchors == [96, 97, 98, 99] && library.settings.holdMs == nil
+      && !library.pieces.contains(where: {
+        $0.family == library.settings.family && (90...93).contains($0.id)
+      })
+    {
+      library.settings.anchors = [90, 91, 92, 93]
+      library.settings.holdMs = 450
+      try db.write(library)
+    }
     guard library.settings.valid else { throw BoardError.storage }
   }
 
   func resetCapture() {
+    history = TagHistory()
     snapshot = nil
     last = nil
     count = 0
@@ -126,8 +248,20 @@ final class Board {
       guard let name = cmd["mode"] as? String,
         ["track", "register", "calibrate", "preview"].contains(name)
       else { throw BoardError.invalid }
+      scan = CornerScan()
       mode = name
       resetCapture()
+      return
+    case "corner":
+      guard mode == "calibrate", let slot = cmd["index"] as? Int, CornerScan.order.contains(slot)
+      else { throw BoardError.invalid }
+      scan.select(slot)
+      return
+    case "done":
+      guard let step = cmd["step"] as? String, let id = cmd["id"] as? Int else {
+        throw BoardError.invalid
+      }
+      try capture(step: step, id: id, now: ProcessInfo.processInfo.systemUptime)
       return
     case "configure":
       guard let payload = cmd["settings"] as? [String: Any] else { throw BoardError.invalid }
@@ -160,25 +294,46 @@ final class Board {
     }
     try db.write(next)
     library = next
+    scan = CornerScan()
     resetCapture()
     if cmd["type"] as? String == "assign" { mode = "track" }
   }
 
-  func observe(_ buffer: CVPixelBuffer) -> [String: Any] {
+  func observe(
+    _ buffer: CVPixelBuffer, at now: Double = ProcessInfo.processInfo.systemUptime,
+    motion: [String: Any] = [:]
+  )
+    -> [String: Any]
+  {
     if mode == "preview" { return ["tags": [], "grid": [], "seen": 0] }
     let settings = library.settings
+    let hold = Double(settings.holdMs ?? 450) / 1000
     let scanning = mode == "register" && snapshot == nil
     var result = detector.observe(
-      buffer, settings: settings.detector, capture: scanning && count + 1 >= settings.stableFrames)
+      buffer,
+      settings: settings.detector.merging(motion) { _, new in new }.merging(["time": now]) {
+        _, new in new
+      }, capture: scanning && count + 1 >= settings.stableFrames)
     let tags = result["tags"] as? [[String: Any]] ?? []
-    if mode == "calibrate" {
-      result["tags"] = tags.filter { $0["anchor"] as? Bool == true }
+    if mode == "calibrate", scan.read(tags, library: library, now: now), let id = scan.candidate {
+      do {
+        try capture(step: scan.step, id: id, now: now)
+      } catch {
+        if let slot = scan.index { scan.select(slot) }
+        result["calibrationError"] = "Could not save corner tags"
+      }
     }
     if scanning {
       let ids = tags.filter { $0["anchor"] as? Bool == false }.compactMap { $0["id"] as? Int }
       let candidate = ids.count == 1 ? ids.first : nil
-      count = candidate == nil ? 0 : (candidate == last ? count + 1 : 1)
-      last = candidate
+      if let candidate {
+        count = candidate == last ? count + 1 : 1
+        lastSeen = now
+        last = candidate
+      } else if !ids.isEmpty || now - lastSeen > hold {
+        count = 0
+        last = nil
+      }
       if count >= settings.stableFrames,
         var snap = result.removeValue(forKey: "snapshot") as? [String: Any]
       {
@@ -187,6 +342,54 @@ final class Board {
       }
     }
     result.removeValue(forKey: "snapshot")
+    if hold > 0 { history.smooth(&result, at: now, hold: hold) }
     return result
+  }
+}
+
+struct TagHistory {
+  private var last = [Int: (time: Double, tag: [String: Any])]()
+  private var grid: (time: Double, lines: [Any])?
+
+  mutating func smooth(_ observation: inout [String: Any], at now: Double, hold: Double) {
+    var tags = observation["tags"] as? [[String: Any]] ?? []
+    let current = Set(tags.compactMap { $0["id"] as? Int })
+    let occupied = Set(tags.compactMap { $0["square"] as? String })
+    last = last.filter { now - $0.value.time <= hold && now >= $0.value.time }
+    let lines = observation["grid"] as? [Any] ?? []
+    if !lines.isEmpty {
+      grid = (now, lines)
+    } else if let grid, now - grid.time <= hold {
+      observation["grid"] = grid.lines
+      observation["gridHeld"] = true
+    } else {
+      grid = nil
+    }
+    for i in tags.indices {
+      guard let id = tags[i]["id"] as? Int else { continue }
+      if tags[i]["duplicate"] as? Bool == true {
+        last[id] = nil
+        continue
+      }
+      if lines.isEmpty, let old = last[id], let square = old.tag["square"] as? String,
+        !occupied.contains(square)
+      {
+        tags[i]["square"] = square
+        tags[i]["heldSquare"] = true
+      } else {
+        last[id] = (now, tags[i])
+      }
+    }
+    for (id, value) in last where !current.contains(id) {
+      if let square = value.tag["square"] as? String, occupied.contains(square) {
+        last[id] = nil
+        continue
+      }
+      var tag = value.tag
+      tag["held"] = true
+      tag["ageMs"] = Int((now - value.time) * 1000)
+      tags.append(tag)
+    }
+    observation["tags"] = tags
   }
 }

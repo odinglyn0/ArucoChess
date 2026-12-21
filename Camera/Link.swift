@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 
 struct Pair: Codable {
   let project: String
@@ -25,16 +26,56 @@ private func digest(_ text: String) -> String {
   SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
+struct StreamSample {
+  let time: Double
+  let rtt: Double?
+  let fps: Int
+  let mbps: Double
+  let drops: Int
+}
+
+struct StreamMeter {
+  private var received = [(time: Double, ms: Double, videoBytes: Int)]()
+  private(set) var drops = 0
+
+  mutating func drop() { drops += 1 }
+
+  mutating func acknowledge(sent: Double, at now: Double, videoBytes: Int) {
+    received.append((now, max(0, now - sent) * 1000, videoBytes))
+  }
+
+  mutating func sample(at now: Double) -> StreamSample {
+    received.removeAll { now - $0.time >= 1 }
+    let videos = received.filter { $0.videoBytes > 0 }
+    let bytes = videos.reduce(0) { $0 + $1.videoBytes }
+    let ms = received.isEmpty ? nil : received.reduce(0.0) { $0 + $1.ms } / Double(received.count)
+    return StreamSample(
+      time: now, rtt: ms, fps: videos.count, mbps: Double(bytes) / 125000, drops: drops)
+  }
+}
+
 final class Link {
   let pair: Pair
   let queue: DispatchQueue
-  let token = secret()
+  private let token: String
+  private let resuming: Bool
   private let client = URLSession(configuration: .ephemeral)
   private var socket: URLSessionWebSocketTask?
   private var active = true
   private(set) var authenticated = false
   private var revision = 0
-  private var pending = [String: Date]()
+  private var pending = [String: (sent: Double, videoBytes: Int)]()
+  private var meter = StreamMeter()
+  var onSample: (StreamSample) -> Void = { _ in }
+
+  func dropVideo() { meter.drop() }
+
+  private func tick() {
+    guard active else { return }
+    onSample(meter.sample(at: ProcessInfo.processInfo.systemUptime))
+    queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.tick() }
+  }
+
   private var lastSuccess = Date()
   private var lastReply = Date()
   private var lastHeartbeat = Date.distantPast
@@ -46,7 +87,10 @@ final class Link {
   var report: () -> [String: Any] = { [:] }
   var expired: () -> Void = {}
 
-  init(_ pair: Pair, queue: DispatchQueue) {
+  init(_ pair: Pair, queue: DispatchQueue, ticket: ResumeTicket? = nil) {
+    token = ticket?.token ?? secret()
+    revision = ticket?.revision ?? 0
+    resuming = ticket != nil
     self.pair = pair
     self.queue = queue
   }
@@ -74,7 +118,20 @@ final class Link {
     }.resume()
   }
 
+  private func remember() {
+    let saved = ResumeTicket(
+      pair: pair, token: token, revision: revision, mode: report()["mode"] as? String ?? "track"
+    ).save()
+    if !saved { log("resume unavailable") }
+  }
+
   func begin() {
+    tick()
+    if resuming {
+      log("checking previous session")
+      pulse()
+      return
+    }
     let verifier = secret()
     log("claiming \(pair.domain)")
     rpc("claim", ["invite": pair.invite, "proof": digest(verifier)]) { ticket in
@@ -88,6 +145,7 @@ final class Link {
           return
         }
         self.authenticated = true
+        self.remember()
         self.log("session authorised")
         self.connect()
         self.pulse()
@@ -95,13 +153,16 @@ final class Link {
     }
   }
 
-  func end() {
+  func end(revoke: Bool = true) {
     guard active else { return }
     active = false
     socket?.cancel(with: .goingAway, reason: nil)
     socket = nil
     joined = false
-    if authenticated { rpc("end", ["token": token]) { _ in } }
+    if revoke {
+      ResumeTicket.clear()
+      if authenticated || resuming { rpc("end", ["token": token]) { _ in } }
+    }
     client.finishTasksAndInvalidate()
   }
 
@@ -113,6 +174,11 @@ final class Link {
       var delay = 0.65
       if let row = result as? [String: Any] {
         self.lastSuccess = Date()
+        if !self.authenticated {
+          self.authenticated = true
+          self.log("session resumed")
+          self.connect()
+        }
         if let number = row["revision"] as? Int, number > self.revision,
           let cmd = row["command"] as? [String: Any]
         {
@@ -121,14 +187,21 @@ final class Link {
             self.failure = (error as? BoardError)?.rawValue ?? "Invalid settings"
           }
           self.revision = number
+          self.remember()
           delay = 0
         }
       } else if result is NSNull || Date().timeIntervalSince(self.lastSuccess) > 12 {
         self.expired()
         return
       }
+      if !self.authenticated {
+        self.queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.pulse() }
+        return
+      }
       if Date().timeIntervalSince(self.lastReply) > 12
-        || self.pending.values.contains(where: { Date().timeIntervalSince($0) > 4 })
+        || self.pending.values.contains(where: {
+          ProcessInfo.processInfo.systemUptime - $0.sent > 4
+        })
       {
         self.connect()
       } else if Date().timeIntervalSince(self.lastHeartbeat) > 5 {
@@ -141,6 +214,7 @@ final class Link {
 
   private func connect() {
     socket?.cancel(with: .goingAway, reason: nil)
+    for frame in pending.values where frame.videoBytes > 0 { dropVideo() }
     pending.removeAll()
     lastReply = Date()
     joined = false
@@ -161,6 +235,7 @@ final class Link {
 
   private func listen(_ task: URLSessionWebSocketTask) {
     task.receive { outcome in
+      let now = ProcessInfo.processInfo.systemUptime
       self.queue.async {
         guard self.active, self.socket === task else { return }
         guard case .success(let packet) = outcome else {
@@ -176,9 +251,16 @@ final class Link {
         {
           if event == "phx_reply", let ref = data["ref"] as? String {
             self.lastReply = Date()
-            self.pending.removeValue(forKey: ref)
+            let ok = (data["payload"] as? [String: Any])?["status"] as? String == "ok"
+            if let frame = self.pending.removeValue(forKey: ref) {
+              if ok {
+                self.meter.acknowledge(sent: frame.sent, at: now, videoBytes: frame.videoBytes)
+              } else if frame.videoBytes > 0 {
+                self.dropVideo()
+              }
+            }
             if ref == "join" {
-              self.joined = (data["payload"] as? [String: Any])?["status"] as? String == "ok"
+              self.joined = ok
               self.log(self.joined ? "realtime connected" : "realtime unavailable")
               if !self.joined { task.cancel() }
             }
@@ -192,25 +274,79 @@ final class Link {
   }
 
   private func push(
-    _ event: String, topic: String, payload: [String: Any], ref: String = UUID().uuidString
+    _ event: String, topic: String, payload: [String: Any], ref: String = UUID().uuidString,
+    video: Bool? = nil
   ) {
     let msg: [String: Any] = ["topic": topic, "event": event, "payload": payload, "ref": ref]
-    guard let data = try? JSONSerialization.data(withJSONObject: msg) else { return }
-    socket?.send(.string(String(decoding: data, as: UTF8.self))) { error in
-      if error != nil { self.queue.async { _ = self.pending.removeValue(forKey: ref) } }
+    guard let socket, let data = try? JSONSerialization.data(withJSONObject: msg) else {
+      if video == true { dropVideo() }
+      return
+    }
+    let message = URLSessionWebSocketTask.Message.string(String(decoding: data, as: UTF8.self))
+    if let video { pending[ref] = (ProcessInfo.processInfo.systemUptime, video ? data.count : 0) }
+    socket.send(message) { error in
+      if error != nil {
+        self.queue.async {
+          if let failed = self.pending.removeValue(forKey: ref), failed.videoBytes > 0 {
+            self.dropVideo()
+          }
+        }
+      }
     }
   }
 
-  func frame(_ bytes: Data) {
+  func frame(_ bytes: Data, video: Bool) {
     guard canSend,
       let encrypted = try? AES.GCM.seal(bytes, using: SymmetricKey(data: pair.key)).combined
-    else { return }
-    let ref = UUID().uuidString
-    pending[ref] = Date()
+    else {
+      if video { dropVideo() }
+      return
+    }
     push(
       "broadcast", topic: pair.topic,
       payload: [
         "type": "broadcast", "event": "frame", "payload": ["box": encrypted.base64EncodedString()],
-      ], ref: ref)
+      ], video: video)
+  }
+}
+
+struct ResumeTicket: Codable {
+  let pair: Pair
+  let token: String
+  let revision: Int
+  let mode: String
+
+  private static let query: [String: Any] = [
+    kSecClass as String: kSecClassGenericPassword,
+    kSecAttrService as String: "com.odinglyn.arucochess",
+    kSecAttrAccount as String: "active-session",
+  ]
+
+  static func clear() {
+    SecItemDelete(query as CFDictionary)
+  }
+
+  static func load() -> ResumeTicket? {
+    var item: CFTypeRef?
+    var request = query
+    request[kSecReturnData as String] = true
+    guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess,
+      let data = item as? Data,
+      let ticket = try? JSONDecoder().decode(ResumeTicket.self, from: data),
+      ticket.pair.valid
+    else { return nil }
+    return ticket
+  }
+
+  func save() -> Bool {
+    guard let data = try? JSONEncoder().encode(self) else { return false }
+    var attrs: [String: Any] = [
+      kSecValueData as String: data,
+      kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+    ]
+    let status = SecItemUpdate(Self.query as CFDictionary, attrs as CFDictionary)
+    if status != errSecItemNotFound { return status == errSecSuccess }
+    attrs.merge(Self.query) { value, _ in value }
+    return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
   }
 }

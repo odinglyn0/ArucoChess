@@ -25,13 +25,14 @@ struct ReadFeedback {
     }
     guard mode == "track" else { return nil }
     let ids = tags.filter { $0["anchor"] as? Bool == false }.compactMap { $0["id"] as? Int }
+    let held = Set(tags.filter { $0["held"] as? Bool == true }.compactMap { $0["id"] as? Int })
     let known = Set(library.pieces.filter { $0.family == library.settings.family }.map(\.id))
     let groups = Dictionary(grouping: ids, by: { $0 })
     let readable = Set(
       groups.compactMap { id, group in group.count == 1 && known.contains(id) ? id : nil })
     streaks = streaks.filter { readable.contains($0.key) }
     var added = false
-    for id in readable {
+    for id in readable where !held.contains(id) {
       streaks[id, default: 0] += 1
       if streaks[id, default: 0] >= library.settings.stableFrames && previous.insert(id).inserted {
         added = true

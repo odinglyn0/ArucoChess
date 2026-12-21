@@ -344,8 +344,33 @@ class Dashboard:
             config = await asyncio.to_thread(vault)
             if config:
                 self.table = Table(client, config)
-            yield
-            await self.stop()
+            pairing = asyncio.create_task(self.standby())
+            try:
+                yield
+            finally:
+                pairing.cancel()
+                await asyncio.gather(pairing, return_exceptions=True)
+                await self.stop()
+
+    async def standby(self):
+        while True:
+            await asyncio.sleep(0.5)
+            if not self.viewers or not self.table:
+                continue
+            try:
+                async with self.lock:
+                    if self.session and self.session.state["phase"] != "idle":
+                        continue
+                    await self.stop()
+                    session = Session(self.table, self.publish)
+                    await session.start()
+                    self.session = session
+                    self.publish()
+            except (CloudError, aiohttp.ClientError, TimeoutError):
+                self.publish(
+                    json.dumps(dict(project=self.table.project, phase="retry"))
+                )
+                await asyncio.sleep(3)
 
     async def stop(self):
         old, self.session = self.session, None
@@ -379,7 +404,11 @@ class Dashboard:
             return web.json_response({"ok": True})
 
     async def qr(self, request):
-        if not self.session or not self.session.invite:
+        if (
+            not self.session
+            or not self.session.invite
+            or request.query.get("sid", self.session.sid) != self.session.sid
+        ):
             raise web.HTTPGone()
         return web.Response(body=self.session.qr(), content_type="image/svg+xml")
 

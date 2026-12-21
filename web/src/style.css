@@ -628,3 +628,86 @@ pre {
     font-size: 12px;
   }
 }
+.camera-controls {
+  min-width: 0;
+  margin: 0 0 16px;
+  padding: 0 0 16px;
+  border: none;
+  border-bottom: 1px solid var(--line);
+}
+.choice {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border-radius: 10px;
+  background: var(--bg);
+  padding: 4px;
+  margin-bottom: 7px;
+}
+.choice button {
+  padding: 9px 5px;
+}
+.choice [aria-pressed="true"] {
+  background: var(--green);
+  color: white;
+}
+.slider span {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.slider output {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.slider input {
+  padding: 0;
+  min-height: 26px;
+  accent-color: var(--green);
+}
+.camera-controls .fields {
+  margin: 8px 0;
+  gap: 22px;
+}
+.chess .held .man {
+  opacity: 0.62;
+}
+.chess .held {
+  outline: 1px dashed #33493e;
+  outline-offset: -3px;
+}
+.corner-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+.corner-grid button {
+  justify-content: space-between;
+  text-align: left;
+  border: 1px solid var(--line);
+  padding: 12px;
+}
+.corner-grid small {
+  display: block;
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.corner-grid [aria-pressed="true"] {
+  background: var(--green);
+  color: white;
+}
+.corner-grid [aria-pressed="true"] small {
+  color: var(--lime);
+}
+.corner-status,
+.manual-corners {
+  margin-top: 16px;
+  font-size: 14px;
+}
+.manual-corners summary {
+  cursor: pointer;
+  font-weight: 550;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
