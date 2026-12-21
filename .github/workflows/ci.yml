@@ -4,10 +4,13 @@ permissions:
   contents: read
 jobs:
   ios:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.3"
       - run: brew install xcodegen
       - run: xcodegen generate
       - run: xcodebuild -project ArucoChess.xcodeproj -scheme ArucoChess -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
@@ -25,3 +28,15 @@ jobs:
       - run: npm ci && npm run build
         working-directory: web
       - run: uv run --locked python -m unittest discover -s checks
+  sessions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - run: supabase init
+      - run: supabase start -x studio,logflare,vector,edge-runtime,imgproxy,storage-api,postgres-meta,inbucket,supavisor
+      - run: supabase status -o json | uv run --locked python checks/session_api.py
