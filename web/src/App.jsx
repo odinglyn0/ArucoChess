@@ -832,7 +832,20 @@ function Live({ status, frame, image, command, busy }) {
       return [...old.slice(-7), current];
     });
   }, [signature, current]);
-  const recognition = frame?.recognition;
+  const [saved, setSaved] = useState(null);
+  const incoming = frame?.recognition;
+  useEffect(() => {
+    if (mode !== "track") {
+      setSaved(null);
+    } else if (incoming?.squares?.length === 64 && incoming.status === "observed") {
+      setSaved({ signature, reading: incoming });
+    }
+  }, [incoming, mode, signature]);
+  const recognition =
+    incoming?.squares?.length === 64 || saved?.signature !== signature
+      ? incoming
+      : { ...saved.reading, status: "held", reason: "searching" };
+  const frozen = recognition?.status === "held";
   const reading = recognition?.squares?.length === 64;
   const calibrated = !!frame?.grid?.length;
   return (
@@ -869,7 +882,7 @@ function Live({ status, frame, image, command, busy }) {
           <DeviceLog key={status.sid} sid={status.sid} logs={logs} />
         </div>
         <div>
-          <fieldset className="card" disabled={busy}>
+          <fieldset className={mode === "track" ? "card position" : "card"} disabled={busy}>
             {mode === "calibrate" ? (
               <GuidedCorners
                 settings={settings}
@@ -887,7 +900,9 @@ function Live({ status, frame, image, command, busy }) {
                 <div className="row">
                   <h3>Board position</h3>
                   <span className="badge">
-                    {reading
+                    {frozen
+                      ? "Last confirmed"
+                      : reading
                       ? recognition.count + " pieces"
                       : recognition?.status === "cooling"
                         ? "Cooling down"
@@ -901,13 +916,24 @@ function Live({ status, frame, image, command, busy }) {
                   dimensions={current ?? history.at(-1)}
                 />
                 <div className="recognition-state">
-                  {reading ? (
+                  {frozen ? (
+                    <>
+                      <span>Holding the last confirmed position</span>
+                      <small>
+                        {recognition.reason === "cooling"
+                          ? "Waiting for the iPhone to cool down"
+                          : recognition.reason === "reading"
+                            ? "Checking the new view"
+                            : "Bring the full board back into view"}
+                      </small>
+                    </>
+                  ) : reading ? (
                     <>
                       <span>
-                        {recognition.unknown
-                          ? recognition.unknown +
-                            " uncertain · shift the view slightly"
-                          : "All 64 squares classified"}
+                        {[
+                          recognition.held ? recognition.held + " held" : "",
+                          recognition.unknown ? recognition.unknown + " uncertain" : "",
+                        ].filter(Boolean).join(" · ") || "All 64 squares confirmed"}
                       </span>
                       <small>
                         ChessQ Lite · {recognition.angle}° above board ·{" "}
@@ -916,9 +942,9 @@ function Live({ status, frame, image, command, busy }) {
                     </>
                   ) : (
                     <span>
-                      {recognition?.status === "uncertain"
-                        ? "Hold steady and keep the whole board visible."
-                        : "Keep all four corner markers and the pieces in view."}
+                      {recognition?.frames
+                        ? "Confirming the position across frames…"
+                        : "Keep the whole board and corner markers in view."}
                     </span>
                   )}
                 </div>

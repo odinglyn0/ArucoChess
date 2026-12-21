@@ -57,6 +57,13 @@ final class BoardTests: XCTestCase {
         }
       }
     }
+    try draw([(90, 720, 80), (91, 80, 80), (93, 720, 720)])
+    let angled = board.observe(image, at: ProcessInfo.processInfo.systemUptime + 3)
+    XCTAssertEqual(angled["seen"] as? Int, 3)
+    let estimate = try XCTUnwrap(angled["grid"] as? [[[NSNumber]]])
+    XCTAssertEqual(estimate.count, 9)
+    XCTAssertEqual(estimate[8][8][0].doubleValue, grid[8][8][0].doubleValue, accuracy: 3)
+    XCTAssertEqual(estimate[8][8][1].doubleValue, grid[8][8][1].doubleValue, accuracy: 3)
   }
 
   func testDropChirpFollowsClockMinutes() {
@@ -68,28 +75,66 @@ final class BoardTests: XCTestCase {
     XCTAssertTrue(chirp.allow(at: Date(timeIntervalSince1970: 3720)))
   }
 
-  func testPieceConsensus() {
-    var consensus = PieceConsensus()
-    var empty = Array(repeating: Float(0), count: 13)
-    empty[0] = 1
-    var rows = Array(repeating: empty, count: 64)
-    rows[36][0] = 0.15
-    rows[36][1] = 0.85
-    XCTAssertEqual(consensus.combine(rows, at: 1).codes[36], "?")
-    let accepted = consensus.combine(rows, at: 1.3)
-    XCTAssertEqual(accepted.codes[36], "wP")
-    XCTAssertEqual(accepted.cue, .beep)
-    XCTAssertNil(consensus.combine(rows, at: 1.6).cue)
-    XCTAssertEqual(consensus.combine(rows, at: 4).codes[36], "?")
-    for square in [0, 1] {
-      rows[square][0] = 0
-      rows[square][6] = 1
+  private func readings(_ pieces: [Int: Int]) -> [[Float]] {
+    (0..<64).map { i in
+      var row = Array(repeating: Float(0), count: 13)
+      row[pieces[i] ?? 0] = 1
+      return row
     }
-    let conflict = consensus.combine(rows, at: 4.3)
-    XCTAssertEqual(conflict.codes[0], "?")
-    XCTAssertEqual(conflict.codes[1], "?")
-    XCTAssertEqual(consensus.combine(rows, at: 6.1).cue, .buzz)
-    XCTAssertNil(consensus.combine(rows, at: 6.2).cue)
+  }
+
+  func testBufferHoldsThroughRotationNoiseAndLoss() {
+    var reader = PieceConsensus()
+    let rows = readings([52: 1, 4: 12, 57: 2, 60: 6])
+    for n in 0..<4 {
+      let result = reader.combine(rows, at: Double(n) * 0.32)
+      XCTAssertTrue(result.codes.allSatisfy { $0 == "?" })
+    }
+    let initial = reader.combine(rows, at: 1.28)
+    XCTAssertEqual(initial.codes[52], "wP")
+    XCTAssertEqual(initial.cue, .beep)
+    let rotated = (0..<64).map { rows[(7 - $0 % 8) * 8 + $0 / 8] }
+    for n in 5..<18 {
+      let result = reader.combine(rotated, at: Double(n) * 0.32)
+      XCTAssertEqual(result.codes, initial.codes)
+      XCTAssertNil(result.cue)
+    }
+    reader.interrupt()
+    for n in 0..<6 {
+      let result = reader.combine(readings([20: 1]), at: 10 + Double(n) * 0.32)
+      XCTAssertEqual(result.codes, initial.codes)
+      XCTAssertGreaterThan(result.held, 0)
+    }
+    XCTAssertEqual(reader.combine(rows, at: 20).codes, initial.codes)
+  }
+
+  func testMoveCommitsBothSquaresTogether() {
+    var reader = PieceConsensus()
+    let rows = readings([52: 1, 4: 12, 57: 2, 60: 6])
+    for n in 0..<6 { _ = reader.combine(rows, at: Double(n) * 0.32) }
+    let moved = readings([36: 1, 4: 12, 57: 2, 60: 6])
+    var beeps = 0
+    for n in 6..<15 {
+      let result = reader.combine(moved, at: Double(n) * 0.32)
+      XCTAssertEqual([result.codes[52], result.codes[36]].filter { $0 == "wP" }.count, 1)
+      if n < 10 { XCTAssertEqual(result.codes[52], "wP") }
+      if n == 14 { XCTAssertEqual(result.codes[36], "wP") }
+      if result.cue == .beep { beeps += 1 }
+    }
+    XCTAssertEqual(beeps, 1)
+  }
+
+  func testDuplicateKingsStayUncertain() {
+    var reader = PieceConsensus()
+    let rows = readings([0: 6, 1: 6])
+    var buzzes = 0
+    for n in 0..<16 {
+      let result = reader.combine(rows, at: Double(n) * 0.32)
+      XCTAssertEqual(result.codes[0], "?")
+      XCTAssertEqual(result.codes[1], "?")
+      if result.cue == .buzz { buzzes += 1 }
+    }
+    XCTAssertEqual(buzzes, 1)
   }
 
   func testTagHoldAndEviction() throws {

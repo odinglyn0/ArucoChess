@@ -526,7 +526,18 @@ pre {
   border-radius: 20px;
   padding: 5px 10px;
 }
+@media (min-width: 851px) {
+  .workspace .position {
+    position: sticky;
+    top: 16px;
+  }
+}
+.position .row {
+  min-height: 34px;
+}
 .recognition-state {
+  min-height: 48px;
+  align-content: start;
   margin-top: 15px;
   display: grid;
   gap: 5px;

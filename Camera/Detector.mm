@@ -160,9 +160,63 @@ static Mat carryGrid(const Mat &before, const Mat &after, const Mat &prior, cons
     return estimate;
 }
 
+static bool validProjection(const Mat &mapping, const Mat &gray) {
+    if (mapping.empty() || !checkRange(mapping)) return false;
+    Points edges;
+    perspectiveTransform(boardEdges,edges,mapping.inv());
+    if (!isContourConvex(edges) || contourArea(edges)<gray.total()*0.005) return false;
+    for (auto p:edges) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || p.x < -gray.cols*0.25 || p.y < -gray.rows*0.25 ||
+            p.x > gray.cols*1.25 || p.y > gray.rows*1.25) return false;
+    }
+    return true;
+}
+
+static Mat fromThree(const Mat &gray, const Points &centres, const Points &points,
+                     const std::vector<int> &visible, NSArray *k) {
+    if (visible.size()!=3 || points.size()!=12 || k.count!=4) return {};
+    Mat intrinsics=(Mat_<double>(3,3)<<[k[0] doubleValue],0,[k[2] doubleValue],
+                    0,[k[1] doubleValue],[k[3] doubleValue],0,0,1);
+    std::vector<Point3f> anchors;
+    for(int id:visible) anchors.emplace_back(boardEdges[id].x,boardEdges[id].y,0);
+    std::vector<Mat> rotations, translations;
+    solveP3P(anchors,centres,intrinsics,noArray(),rotations,translations,SOLVEPNP_AP3P);
+    double best=0.25;
+    Mat result;
+    for(size_t n=0;n<rotations.size();++n) {
+        Mat pose;
+        Rodrigues(rotations[n],pose);
+        translations[n].copyTo(pose.col(2));
+        bool front=true;
+        for(auto edge:boardEdges)
+            if (pose.at<double>(2,0)*edge.x+pose.at<double>(2,1)*edge.y+pose.at<double>(2,2)<=0) front=false;
+        if(!front) continue;
+        Mat mapping=(intrinsics*pose).inv();
+        if (!validProjection(mapping,gray)) continue;
+        Points rectified;
+        perspectiveTransform(points,rectified,mapping);
+        double total=0,squares=0,skew=0;
+        for(int i=0;i<12;++i) {
+            int base=i-i%4;
+            Point2f a=rectified[base+(i+1)%4]-rectified[i];
+            Point2f b=rectified[base+(i+3)%4]-rectified[i];
+            total+=norm(a);
+            squares+=a.dot(a);
+            skew+=std::abs(a.dot(b))/std::max(1e-6,norm(a)*norm(b));
+        }
+        if(total<0.6 || total>24) continue;
+        double score=std::sqrt(std::max(0.,12*squares/(total*total)-1))+skew/12;
+        if(score<best) {
+            result=mapping;
+            best=score;
+        }
+    }
+    return result;
+}
+
 struct BoardModel {
     SquareMesh mesh;
-    Points reference;
+    Points reference, anchorShape;
     std::vector<int> layout;
     double nextScan = 0;
     double previousTime = -1;
@@ -230,7 +284,7 @@ struct BoardModel {
                 matched.insert(matched.end(),reference.begin()+4*index,reference.begin()+4*index+4);
             }
             mapping = findHomography(points, matched, 0);
-            if (!reliable(points, matched, mapping, rms)) {
+            if (!reliable(points, matched, mapping, rms) || !validProjection(mapping,gray)) {
                 mapping.release();
                 nextScan = std::min(now+0.25, nextScan);
             } else {
@@ -239,9 +293,32 @@ struct BoardModel {
                 details[@"points"] = @(matched.size());
             }
         }
-        if (mapping.empty() && complete) {
-            mapping = getPerspectiveTransform(centres, boardEdges);
-            details[@"source"] = @"anchors";
+        if (complete) {
+            Mat anchorMap = getPerspectiveTransform(centres,boardEdges);
+            Points shape;
+            perspectiveTransform(points,shape,anchorMap);
+            if(anchorShape.empty()) anchorShape=shape;
+            else for(size_t i=0;i<shape.size();++i) anchorShape[i]+=0.12f*(shape[i]-anchorShape[i]);
+            if (mapping.empty()) {
+                mapping=anchorMap;
+                details[@"source"] = @"anchors";
+            }
+        }
+        if(mapping.empty() && visible.size()==3) {
+            if(anchorShape.size()==16) {
+                Points matched;
+                for(int index:visible) matched.insert(matched.end(),anchorShape.begin()+4*index,anchorShape.begin()+4*index+4);
+                Mat candidate=findHomography(points,matched,0);
+                if(reliable(points,matched,candidate,rms) && validProjection(candidate,gray)) {
+                    mapping=candidate;
+                    details[@"source"]=@"anchor geometry";
+                    details[@"rmsSquares"]=@(rms);
+                }
+            }
+            if(mapping.empty()) {
+                mapping=fromThree(gray,centres,points,visible,settings[@"intrinsics"]);
+                if(!mapping.empty()) details[@"source"]=@"three anchors";
+            }
         }
         if (!mapping.empty()) {
             lastAnchored = now;
@@ -249,6 +326,7 @@ struct BoardModel {
         } else if (continuous && now-lastAnchored <= 2.0) {
             resize(gray,half,cv::Size(),0.5,0.5,INTER_AREA);
             if (previous.size() == half.size()) mapping = carryGrid(previous,half,prior,rotation);
+            if (!mapping.empty() && !validProjection(mapping,gray)) mapping.release();
             if (!mapping.empty()) {
                 details[@"source"] = @"optical flow";
             } else if (now-lastAnchored <= 0.35 && values.count == 9) {
@@ -357,6 +435,9 @@ struct BoardModel {
     if (!_engine || _family != family || _minimum != minimum || _refine != refine) {
         if (_family != family) _board = BoardModel();
         DetectorParameters params;
+        params.minDistanceToBorder = 2;
+        params.perspectiveRemovePixelPerCell = 8;
+        params.cornerRefinementWinSize = 4;
         params.cornerRefinementMethod = refine ? CORNER_REFINE_SUBPIX : CORNER_REFINE_NONE;
         params.minMarkerPerimeterRate = 4.0 * minimum / std::max(gray.cols, gray.rows);
         std::vector<Dictionary> families = {familyFor(4),familyFor(5),familyFor(6)};

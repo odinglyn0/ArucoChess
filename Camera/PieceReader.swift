@@ -7,6 +7,7 @@ struct BoardView {
   let elevation: Int
   let corners: [SIMD2<Float>]
   let span: Float
+  let quality: Float
 
   init?(_ metadata: [String: Any], camera: ARCamera) {
     guard metadata["gridHeld"] as? Bool != true,
@@ -14,7 +15,7 @@ struct BoardView {
       grid.allSatisfy({ $0.count == 9 && $0.allSatisfy { $0.count == 2 } }),
       let fit = metadata["fit"] as? [String: Any],
       let source = fit["source"] as? String, source != "inertial",
-      (fit["segments"] as? Int ?? 0) >= 24
+      let segments = fit["segments"] as? Int, segments >= 16
     else { return nil }
     let points = [grid[0][0], grid[0][8], grid[8][8], grid[8][0]].map {
       SIMD2<Float>($0[0].floatValue, $0[1].floatValue)
@@ -22,7 +23,7 @@ struct BoardView {
     let size = camera.imageResolution
     guard
       points.allSatisfy({
-        $0.x >= -2 && $0.y >= -2 && $0.x <= Float(size.width) + 2 && $0.y <= Float(size.height) + 2
+        $0.x >= -5 && $0.y >= -5 && $0.x <= Float(size.width) + 5 && $0.y <= Float(size.height) + 5
       })
     else { return nil }
     let inverse = camera.intrinsics.inverse
@@ -44,7 +45,7 @@ struct BoardView {
     let height = ys.max()! - top
     guard width > 125, height > 85 else { return nil }
     let angle = asin(min(1, cosine))
-    let margin = max(width, height) * (0.045 + 0.155 * cos(angle))
+    let margin = max(width, height) * (0.035 + 0.095 * cos(angle))
     let dx = right * ((width + 2 * margin) / 644)
     let dy = down * ((height + 2 * margin) / 644)
     let origin = right * (left - margin) + down * (top - margin) + (dx + dy) * 0.5
@@ -52,6 +53,10 @@ struct BoardView {
     elevation = Int((angle * 180 / Float.pi).rounded())
     corners = points
     span = max(width, height)
+    let support = min(Float(segments) / 85, 1)
+    let motion: Float = fit["moving"] as? Bool == true ? 0.88 : 1
+    let tracking: Float = source == "optical flow" ? 0.84 : 1
+    quality = max(0.55, (0.52 + 0.48 * support) * motion * tracking)
   }
 
   func matches(_ other: BoardView) -> Bool {
@@ -63,57 +68,185 @@ struct BoardView {
 
 struct PieceConsensus {
   static let labels = [".", "wP", "wN", "wB", "wR", "wQ", "wK", "bP", "bN", "bB", "bR", "bQ", "bK"]
-  private var previous: [[Float]] = []
-  private var priorCodes = [String]()
+  private struct Sample {
+    let time: Double
+    let rows: [[Float]]
+    let weight: Float
+  }
+  private var samples = [Sample]()
+  private var locked = Array(repeating: -1, count: 64)
+  private var scores = Array(repeating: 0, count: 64)
+  private var pending = Array(repeating: -1, count: 64)
+  private var since = Array(repeating: 0.0, count: 64)
   private var uncertainSince: Double?
   private var warned = false
-  private var lastTime = -Double.infinity
+  private(set) var ready = false
 
-  mutating func combine(_ probabilities: [[Float]], at now: Double) -> (
-    codes: [String], scores: [Int], cue: Cue?
+  mutating func interrupt() {
+    samples.removeAll(keepingCapacity: true)
+    pending = Array(repeating: -1, count: 64)
+    uncertainSince = nil
+    warned = false
+  }
+
+  private func aligned(_ rows: [[Float]]) -> [[Float]] {
+    guard ready else { return rows }
+    var best = rows
+    var bestScore = -Float.infinity
+    var candidate = rows
+    for turn in 0..<4 {
+      var score: Float = turn == 0 ? 1.5 : 0
+      for i in 0..<64 where locked[i] > 0 {
+        let start = locked[i] <= 6 ? 1 : 7
+        let colour = candidate[i][start..<(start + 6)].reduce(0, +)
+        score += candidate[i][locked[i]] + colour
+      }
+      if score > bestScore {
+        bestScore = score
+        best = candidate
+      }
+      candidate = (0..<64).map { candidate[(7 - $0 % 8) * 8 + $0 / 8] }
+    }
+    return best
+  }
+
+  private func plausible(_ from: Int, _ to: Int, _ target: Int) -> Bool {
+    let piece = locked[from]
+    let white = piece <= 6
+    let captured = locked[to]
+    guard piece > 0, target > 0, white == (target <= 6),
+      captured <= 0 || (captured <= 6) != white
+    else { return false }
+    let dx = to % 8 - from % 8
+    let dy = to / 8 - from / 8
+    let x = abs(dx)
+    let y = abs(dy)
+    let kind = (piece - 1) % 6
+    if kind == 0 {
+      let advance = white ? -dy : dy
+      if to / 8 == (white ? 0 : 7) {
+        guard (1...4).contains((target - 1) % 6) else { return false }
+      } else if piece != target {
+        return false
+      }
+      if x == 1 { return advance == 1 && captured != 0 }
+      return x == 0 && captured <= 0
+        && (advance == 1
+          || (advance == 2 && from / 8 == (white ? 6 : 1) && locked[(from + to) / 2] <= 0))
+    }
+    guard piece == target else { return false }
+    switch kind {
+    case 1: return x * y == 2
+    case 2: guard x == y else { return false }
+    case 3: guard x * y == 0 else { return false }
+    case 4: guard x == y || x * y == 0 else { return false }
+    default: return max(x, y) == 1
+    }
+    let step = dy.signum() * 8 + dx.signum()
+    for n in 1..<max(x, y) where locked[from + step * n] > 0 { return false }
+    return true
+  }
+
+  mutating func combine(_ probabilities: [[Float]], at now: Double, quality: Float = 1) -> (
+    codes: [String], scores: [Int], cue: Cue?, held: Int, frames: Int
   ) {
-    if now - lastTime > 1.8 { previous.removeAll() }
-    lastTime = now
-    var codes = Array(repeating: "?", count: 64)
-    var scores = Array(repeating: 0, count: 64)
+    if let last = samples.last, now - last.time > 1.5 || now <= last.time { interrupt() }
+    let rows = aligned(probabilities)
+    samples.append(Sample(time: now, rows: rows, weight: quality))
+    samples.removeAll { now - $0.time > 4.5 }
+    if samples.count > 16 { samples.removeFirst() }
+    let recent = samples.suffix(6)
+    let weight = recent.reduce(Float(0)) { $0 + $1.weight }
+    let duration = now - (recent.first?.time ?? now)
+    let enough = recent.count >= 4 && duration >= 0.85 && weight >= 3.2
+    var agreed = Array(repeating: -1, count: 64)
+    var confidence = Array(repeating: 0, count: 64)
     for i in 0..<64 {
-      let row = probabilities[i]
-      guard let winner = row.indices.max(by: { row[$0] < row[$1] }) else { continue }
-      let confidence = row[winner]
-      let prior = previous.isEmpty ? 0 : previous[i][winner]
-      scores[i] = Int((100 * confidence).rounded())
-      if confidence >= 0.985 || (confidence >= 0.70 && prior >= 0.60) {
-        codes[i] = Self.labels[winner]
+      var totals = Array(repeating: Float(0), count: 13)
+      for sample in recent {
+        for c in 0..<13 { totals[c] += sample.rows[i][c] * sample.weight }
+      }
+      let winner = totals.indices.max { totals[$0] < totals[$1] }!
+      let support = recent.filter { $0.rows[i][winner] >= 0.58 }.count
+      let mean = totals[winner] / weight
+      let threshold: Float = winner == 0 ? 0.85 : 0.70
+      if mean >= threshold && support * 4 >= recent.count * 3 && rows[i][winner] >= 0.5 {
+        agreed[i] = winner
+        confidence[i] = Int((mean * 100).rounded())
       }
     }
-    previous = probabilities
-    for king in ["wK", "bK"] {
-      let indices = codes.indices.filter { codes[$0] == king }
-      if indices.count > 1 { for i in indices { codes[i] = "?" } }
+    for king in [6, 12] {
+      let locations = agreed.indices.filter { agreed[$0] == king }
+      if locations.count > 1 {
+        for i in locations where locked[i] != king { agreed[i] = -1 }
+      }
     }
-    let added = codes.indices.contains { i in
-      codes[i] != "?" && codes[i] != "." && (priorCodes.isEmpty || priorCodes[i] != codes[i])
+    for i in 0..<64 where pending[i] != agreed[i] {
+      pending[i] = agreed[i]
+      since[i] = now
     }
-    if priorCodes.isEmpty { priorCodes = Array(repeating: ".", count: 64) }
-    for i in codes.indices where codes[i] != "?" { priorCodes[i] = codes[i] }
-    if codes.contains("?") {
+
+    var next = locked
+    if enough && !ready && duration >= 1.15 && agreed.filter({ $0 >= 0 }).count >= 40 {
+      next = agreed
+      ready = true
+    } else if enough && ready {
+      let changed = locked.indices.filter { agreed[$0] >= 0 && locked[$0] != agreed[$0] }
+      let sources = changed.filter { locked[$0] > 0 && agreed[$0] == 0 }
+      let targets = changed.filter { agreed[$0] > 0 }
+      if sources.count == 1, targets.count == 1,
+        let a = sources.first, let b = targets.first,
+        plausible(a, b, agreed[b]), now - max(since[a], since[b]) >= 0.3
+      {
+        next[a] = 0
+        next[b] = agreed[b]
+      }
+      let major = changed.filter { locked[$0] >= 0 }
+      let rebuild = major.count > 2
+      let delay = rebuild ? 4.0 : 2.5
+      let safe =
+        !rebuild
+        || (agreed.filter { $0 >= 0 }.count >= 54 && major.allSatisfy { now - since[$0] >= delay })
+      for i in changed {
+        if locked[i] < 0 {
+          if now - since[i] >= 0.55 { next[i] = agreed[i] }
+        } else if safe && now - since[i] >= delay && confidence[i] >= 84 {
+          next[i] = agreed[i]
+        }
+      }
+    }
+    for king in [6, 12] where next.filter({ $0 == king }).count > 1 {
+      for i in 0..<64 where next[i] == king && locked[i] != king { next[i] = locked[i] }
+    }
+    let added = next.indices.contains { next[$0] > 0 && next[$0] != locked[$0] }
+    locked = next
+    var held = 0
+    for i in 0..<64 where locked[i] >= 0 {
+      if enough && locked[i] == agreed[i] { scores[i] = confidence[i] } else { held += 1 }
+    }
+    var cue: Cue? = added ? .beep : nil
+    if ready && (locked.contains(-1) || held > 0) {
       if uncertainSince == nil { uncertainSince = now }
-      if !warned, let start = uncertainSince, now - start > 2 {
+      if !warned, let start = uncertainSince, now - start > 2, !added {
         warned = true
-        return (codes, scores, .buzz)
+        cue = .buzz
       }
     } else {
       uncertainSince = nil
       warned = false
     }
-    return (codes, scores, added ? .beep : nil)
+    return (locked.map { $0 < 0 ? "?" : Self.labels[$0] }, scores, cue, held, recent.count)
   }
 }
 
 private final class ChessModel {
   private var model: MLModel?
   private var useCPU = false
-  enum Failure: Error { case missing, invalidInput(OSType), invalidOutput, nonfinite }
+  enum Failure: Error {
+    case missing
+    case invalidInput(OSType)
+    case invalidOutput, nonfinite
+  }
 
   func retryOnCPU() -> Bool {
     guard !useCPU else { return false }
@@ -193,8 +326,17 @@ final class PieceReader {
     lastView = nil
     readingView = nil
     lastTime = -.infinity
+    lastVisible = -.infinity
     consensus = PieceConsensus()
     next = 0
+  }
+
+  private func holding(_ reason: String, at now: Double) -> [String: Any] {
+    var report = state
+    report["status"] = consensus.ready ? "held" : reason
+    report["reason"] = reason
+    if lastTime.isFinite { report["ageMs"] = max(0, Int((now - lastTime) * 1000)) }
+    return report
   }
 
   func observe(
@@ -208,8 +350,12 @@ final class PieceReader {
     }
     guard let view = BoardView(metadata, camera: frame.camera) else {
       lastView = nil
-      if now - lastVisible > 0.6 && readingView != nil { reset() }
-      return ["status": "searching"]
+      if now - lastVisible > 0.6 && readingView != nil {
+        consensus.interrupt()
+        readingView = nil
+        epoch += 1
+      }
+      return holding("searching", at: now)
     }
     lastView = view
     lastVisible = now
@@ -227,7 +373,9 @@ final class PieceReader {
         if case .failure(let error) = result {
           if let failure = error as? ChessModel.Failure {
             diagnostics = String(describing: failure)
-            if case .nonfinite = failure, model.retryOnCPU() { diagnostics += " · switching to CPU" }
+            if case .nonfinite = failure, model.retryOnCPU() {
+              diagnostics += " · switching to CPU"
+            }
           } else {
             let cause = error as NSError
             diagnostics = "\(cause.domain) #\(cause.code)"
@@ -242,19 +390,27 @@ final class PieceReader {
           else { return }
           switch result {
           case .success(let rows):
-            let board = consensus.combine(rows, at: now)
+            let board = consensus.combine(rows, at: now, quality: view.quality)
             if let cue = board.cue { sound(cue) }
             let unknown = board.codes.filter { $0 == "?" }.count
             let count = board.codes.filter { $0 != "?" && $0 != "." }.count
             let ms = Int(elapsed * 1000)
-            trace("ChessQ → \(count) pieces · \(unknown) uncertain · \(view.elevation)° · \(ms) ms")
-            state = [
-              "status": "observed", "squares": board.codes, "scores": board.scores, "ms": ms,
-              "count": count, "unknown": unknown,
-            ]
+            trace(
+              "ChessQ → \(count) pieces · \(unknown) uncertain · \(board.held) held · \(board.frames) votes · \(view.elevation)° · \(ms) ms"
+            )
+            if consensus.ready {
+              state = [
+                "status": "observed", "squares": board.codes, "scores": board.scores, "ms": ms,
+                "count": count, "unknown": unknown, "held": board.held, "frames": board.frames,
+              ]
+            } else {
+              state = ["status": "reading", "frames": board.frames, "ms": ms]
+            }
           case .failure:
             trace("ChessQ · \(failureMessage) · \(Int(elapsed * 1000)) ms · inference unavailable")
-            state = ["status": "uncertain"]
+            readingView = nil
+            if !consensus.ready { state = ["status": "uncertain"] }
+            return
           }
           lastTime = now
           readingView = view
@@ -262,7 +418,7 @@ final class PieceReader {
       }
     }
     guard let readingView, readingView.matches(view), now - lastTime < 1.8 else {
-      return ["status": heat == .critical ? "cooling" : "reading", "angle": view.elevation]
+      return holding(heat == .critical ? "cooling" : "reading", at: now)
     }
     var report = state
     report["angle"] = view.elevation

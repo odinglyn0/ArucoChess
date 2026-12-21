@@ -93,6 +93,7 @@ final class Link {
   var received: ([String: Any]) throws -> Void = { _ in }
   var report: () -> [String: Any] = { [:] }
   var expired: () -> Void = {}
+  var authorised: () -> Void = {}
 
   init(_ pair: Pair, queue: DispatchQueue, ticket: ResumeTicket? = nil) {
     token = ticket?.token ?? secret()
@@ -159,6 +160,7 @@ final class Link {
           return
         }
         self.authenticated = true
+        self.authorised()
         self.remember()
         self.log("session authorised")
         self.connect()
@@ -190,6 +192,7 @@ final class Link {
         self.lastSuccess = Date()
         if !self.authenticated {
           self.authenticated = true
+          self.authorised()
           self.log("session resumed")
           self.connect()
         }

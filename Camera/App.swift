@@ -11,63 +11,66 @@ struct ArucoChessApp: App {
 
   var body: some Scene {
     WindowGroup {
-      VStack(alignment: .leading, spacing: 0) {
-        Text("initialised")
-          .font(.system(.title2, design: .monospaced, weight: .medium))
-          .accessibilityAddTraits(.isHeader)
-          .padding(.vertical, 18)
-        Divider()
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(camera.lines.enumerated()), id: \.offset) { _, line in
-              LogEntry(line: line)
-            }
-          }
-          .font(.system(.footnote, design: .monospaced))
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.vertical, 16)
-          .textSelection(.enabled)
-        }
-        Divider()
-        if camera.running, let scan = camera.corner {
-          HStack {
-            VStack(alignment: .leading, spacing: 4) {
-              Menu {
-                ForEach(CornerScan.order, id: \.self) { i in
-                  Button(CornerScan.labels[i]) { camera.selectCorner(i) }
+      Group {
+        if camera.paired {
+          VStack(alignment: .leading, spacing: 0) {
+            Text("initialised")
+              .font(.system(.title2, design: .monospaced, weight: .medium))
+              .accessibilityAddTraits(.isHeader)
+              .padding(.vertical, 18)
+            Divider()
+            ScrollView {
+              LazyVStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(camera.lines.enumerated()), id: \.offset) { _, line in
+                  LogEntry(line: line)
                 }
-              } label: {
-                Label(
-                  scan.index.map { CornerScan.labels[$0] } ?? "Calibrate",
-                  systemImage: "chevron.up.chevron.down"
-                )
-                .font(.subheadline.weight(.medium)).foregroundStyle(.white)
               }
-              Text(scan.message).font(.caption).foregroundStyle(.secondary)
+              .font(.system(.footnote, design: .monospaced))
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.vertical, 16)
+              .textSelection(.enabled)
             }
-            Spacer()
-            if let index = scan.index {
-              Button("Done") { camera.finishCorner(scan) }
-                .disabled(scan.candidate == nil)
-                .accessibilityLabel("Accept " + CornerScan.labels[index])
-            } else if scan.complete {
-              Image(systemName: "checkmark").foregroundStyle(.secondary)
+            Divider()
+            if let scan = camera.corner {
+              HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                  Menu {
+                    ForEach(CornerScan.order, id: \.self) { i in
+                      Button(CornerScan.labels[i]) { camera.selectCorner(i) }
+                    }
+                  } label: {
+                    Label(
+                      scan.index.map { CornerScan.labels[$0] } ?? "Calibrate",
+                      systemImage: "chevron.up.chevron.down"
+                    )
+                    .font(.subheadline.weight(.medium)).foregroundStyle(.white)
+                  }
+                  Text(scan.message).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let index = scan.index {
+                  Button("Done") { camera.finishCorner(scan) }
+                    .disabled(scan.candidate == nil)
+                    .accessibilityLabel("Accept " + CornerScan.labels[index])
+                } else if scan.complete {
+                  Image(systemName: "checkmark").foregroundStyle(.secondary)
+                }
+              }
+              .padding(.vertical, 12)
+              Divider()
             }
-          }
-          .padding(.vertical, 12)
-          Divider()
-        }
-        if camera.running { StreamFooter(readout: camera.readout) }
-        Group {
-          if camera.running {
+            StreamFooter(readout: camera.readout)
             Button("End Session", role: .destructive, action: camera.end)
               .foregroundStyle(.red)
-          } else {
-            Button("Scan Pair Code", action: camera.resume)
+              .buttonStyle(ConsoleButton())
+              .padding(.vertical, 16)
           }
+        } else {
+          Text(camera.prompt)
+            .font(.system(.title2, design: .monospaced, weight: .medium))
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .buttonStyle(ConsoleButton())
-        .padding(.vertical, 16)
       }
       .padding(.horizontal, 20)
       .background(Color.black.ignoresSafeArea())
@@ -178,13 +181,14 @@ final class StreamReadout: ObservableObject {
     }
     if now >= nextScale {
       nextScale = now + 0.2
-      let peaks = [
+      let peaks: [Double] = [
         points.compactMap(\.rtt).max() ?? 0, points.compactMap(\.cpu).max() ?? 0,
         points.compactMap(\.mb).max() ?? 0,
       ]
       for i in 0..<3 {
-        let unit = [10.0, 5, 25][i]
-        let top = min(i == 1 ? 100.0 : .infinity, max(unit, ceil(peaks[i] * 1.12 / unit) * unit))
+        let unit: Double = [10.0, 5.0, 25.0][i]
+        let rounded = ceil(peaks[i] * 1.12 / unit) * unit
+        let top = min(i == 1 ? 100.0 : Double.infinity, max(unit, rounded))
         limits[i] =
           points.count < 3 ? top : limits[i] + (top - limits[i]) * (top > limits[i] ? 0.7 : 0.15)
       }
@@ -653,7 +657,9 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   }
 
   @Published var lines = [String]()
-  @Published var running = false
+  @Published private(set) var paired = false
+  @Published private(set) var prompt = "Point at QR code."
+  private var running = false
   private let session = ARSession()
   private let motion = CMMotionManager()
   private let lighting = CameraLighting()
@@ -692,16 +698,21 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   private var summary = [String: Any]()
 
   func resume() {
-    guard !running, ARWorldTrackingConfiguration.isSupported else { return }
+    guard !running else { return }
+    guard ARWorldTrackingConfiguration.isSupported else {
+      prompt = "Camera tracking unavailable"
+      return
+    }
+    prompt = "Point at QR code."
     guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
       if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
-        AVCaptureDevice.requestAccess(for: .video) { granted in
+        AVCaptureDevice.requestAccess(for: .video) { _ in
           DispatchQueue.main.async {
-            if granted && UIApplication.shared.applicationState == .active { self.resume() }
+            if UIApplication.shared.applicationState == .active { self.resume() }
           }
         }
       } else {
-        lines = ["enable camera access in settings"]
+        prompt = "Enable camera access in Settings"
       }
       return
     }
@@ -728,43 +739,53 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         }
         self.session.run(config, options: [.resetTracking, .removeExistingAnchors])
         if let ticket = ResumeTicket.load() {
-          self.scanning = false
           self.connect(ticket.pair, ticket: ticket)
         } else {
           self.log("scan the dashboard pair code")
         }
       } catch {
-        self.log("database unavailable")
-        DispatchQueue.main.async { self.end() }
+        DispatchQueue.main.async {
+          self.stop(revoke: false)
+          self.prompt = "Database unavailable"
+        }
       }
     }
   }
 
-  func end() { stop(revoke: true) }
+  func end() {
+    paired = false
+    prompt = "Point at QR code."
+    queue.async { self.disconnect(revoke: true, scan: true) }
+  }
 
   func stop(revoke: Bool) {
     guard running else { return }
     running = false
+    paired = false
     queue.async {
-      self.scanning = false
-      self.focus.reset()
-      self.lighting.reset()
-      self.feed = .redacted
       self.session.pause()
-      self.motion.stopDeviceMotionUpdates()
-      self.audio.stop()
-      self.reader.reset()
-      self.link?.end(revoke: revoke)
-      if revoke { ResumeTicket.clear() }
-      self.link = nil
-      self.publishCorner()
-      DispatchQueue.main.async { self.readout.reset() }
-      self.summary = [:]
-      self.board?.resetTracking()
-      self.previousPose = nil
-      self.previousK = nil
-      self.log("session ended")
+      self.disconnect(revoke: revoke, scan: false)
     }
+  }
+
+  private func disconnect(revoke: Bool, scan: Bool) {
+    self.scanning = scan
+    self.focus.reset()
+    self.lighting.reset()
+    self.feed = .redacted
+    self.motion.stopDeviceMotionUpdates()
+    self.audio.stop()
+    self.reader.reset()
+    self.link?.end(revoke: revoke)
+    if revoke { ResumeTicket.clear() }
+    self.link = nil
+    self.publishCorner()
+    DispatchQueue.main.async { self.readout.reset() }
+    self.summary = [:]
+    self.board?.resetTracking()
+    self.previousPose = nil
+    self.previousK = nil
+    self.log("session ended")
   }
 
   private func connect(_ pair: Pair, ticket: ResumeTicket? = nil) {
@@ -799,24 +820,18 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       DispatchQueue.main.async { self?.readout.append(sample) }
     }
     link.log = { [weak self] in self?.log($0) }
+    link.authorised = { [weak self, weak link] in
+      guard let self, self.link === link else { return }
+      self.scanning = false
+      DispatchQueue.main.async { self.paired = true }
+    }
     link.expired = { [weak self, weak link] in
       guard let self, self.link === link else { return }
-      self.log("session unavailable · scan the dashboard pair code")
-      self.focus.reset()
-      self.lighting.reset()
-      self.audio.stop()
-      self.reader.reset()
-      self.feed = .redacted
-      self.motion.stopDeviceMotionUpdates()
-      self.link?.end()
-      self.link = nil
-      self.publishCorner()
-      DispatchQueue.main.async { self.readout.reset() }
-      self.summary = [:]
-      self.board?.resetTracking()
-      self.previousPose = nil
-      self.previousK = nil
-      self.scanning = true
+      self.disconnect(revoke: true, scan: true)
+      DispatchQueue.main.async {
+        self.paired = false
+        self.prompt = "Point at QR code."
+      }
     }
     link.received = { [weak self] command in
       if command["type"] as? String == "feed" {
@@ -835,7 +850,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       try self?.board?.command(command)
       self?.publishCorner()
       self?.focus.reset()
-      self?.reader.reset()
       if self?.board?.library.settings.sound == false { self?.audio.stop() }
       self?.log("applied \(command["type"] as? String ?? "command")")
     }
@@ -877,7 +891,10 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   func session(_ session: ARSession, didFailWithError error: Error) {
     queue.async {
       self.log(error.localizedDescription)
-      DispatchQueue.main.async { self.end() }
+      DispatchQueue.main.async {
+        self.stop(revoke: false)
+        self.prompt = "Camera unavailable"
+      }
     }
   }
 
@@ -901,6 +918,8 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         let pair = try? JSONDecoder().decode(Pair.self, from: Data(text.utf8)), pair.valid
       {
         scanning = false
+        link?.end(revoke: false)
+        ResumeTicket.clear()
         connect(pair)
       }
       return
@@ -946,6 +965,10 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       previousPose = nil
       previousK = nil
     }
+    prediction["intrinsics"] = [
+      intrinsics.columns.0.x, intrinsics.columns.1.y, intrinsics.columns.2.x,
+      intrinsics.columns.2.y,
+    ]
     prediction["moving"] = moving
     var meta = board.observe(buffer, at: frame.timestamp, motion: prediction)
     if board.mode == "calibrate" {
