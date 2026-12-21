@@ -12,6 +12,8 @@ import uuid
 import aiohttp
 from aiohttp import WSMsgType, web
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import segno
 
@@ -31,17 +33,52 @@ def key_valid(key, private):
         return len(key) > 24
     try:
         body = key.split(".")[1]
-        return json.loads(base64.urlsafe_b64decode(body + "==="))["role"] == ("service_role" if private else "anon")
+        return json.loads(base64.urlsafe_b64decode(body + "==="))["role"] == (
+            "service_role" if private else "anon"
+        )
     except (ValueError, KeyError, TypeError, IndexError):
         return False
 
 
 def credentials(data):
-    match = re.fullmatch(r"(?:https://)?([a-z0-9]{20})(?:\.supabase\.co)?/?", data.get("project", "").strip())
+    match = re.fullmatch(
+        r"(?:https://)?([a-z0-9]{20})(?:\.supabase\.co)?/?",
+        data.get("project", "").strip(),
+    )
     anon, private = data.get("anon", "").strip(), data.get("private", "").strip()
     if not match or not key_valid(anon, False) or not key_valid(private, True):
-        raise CloudError("Enter a hosted project URL, publishable or anon key, and a secret or service_role key.")
+        raise CloudError(
+            "Enter a hosted project URL, publishable or anon key, and a secret or service_role key."
+        )
     return dict(project=match[1], anon=anon, private=private)
+
+
+class KeyEnvelope:
+    def __init__(self):
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+
+    def public(self):
+        return self.key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+
+    def open(self, data):
+        try:
+            secret = self.key.decrypt(
+                base64.b64decode(data["wrapped"], validate=True),
+                padding.OAEP(
+                    mgf=padding.MGF1(hashes.SHA256()),
+                    algorithm=hashes.SHA256(),
+                    label=None,
+                ),
+            )
+            iv = base64.b64decode(data["iv"], validate=True)
+            blob = base64.b64decode(data["sealed"], validate=True)
+            return json.loads(AESGCM(secret).decrypt(iv, blob, None))
+        except (ValueError, KeyError, TypeError, InvalidTag):
+            raise CloudError(
+                "Could not unlock credentials. Refresh the dashboard and try again."
+            ) from None
 
 
 def vault(value=None):
@@ -55,7 +92,10 @@ def vault(value=None):
 
 @web.middleware
 async def local(request, handler):
-    if request.host != "127.0.0.1:8787" or request.headers.get("Origin", ORIGIN) != ORIGIN:
+    if (
+        request.host != "127.0.0.1:8787"
+        or request.headers.get("Origin", ORIGIN) != ORIGIN
+    ):
         raise web.HTTPForbidden()
     if request.headers.get("Sec-Fetch-Site", "none") not in {"none", "same-origin"}:
         raise web.HTTPForbidden()
@@ -66,7 +106,10 @@ async def local(request, handler):
     except CloudError as error:
         result = web.json_response({"error": str(error)}, status=400)
     except (aiohttp.ClientError, TimeoutError):
-        result = web.json_response({"error": "Supabase unreachable. Check the project and network."}, status=503)
+        result = web.json_response(
+            {"error": "Supabase unreachable. Check the project and network."},
+            status=503,
+        )
     result.headers["Cache-Control"] = "no-store"
     result.headers["Content-Security-Policy"] = (
         "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; "
@@ -86,9 +129,18 @@ class Table:
 
     async def request(self, method, params, body=None):
         url = f"https://{self.project}.supabase.co/rest/v1/chess_sessions"
-        async with self.client.request(method, url, params=params, headers=self.headers, json=body, allow_redirects=False) as response:
+        async with self.client.request(
+            method,
+            url,
+            params=params,
+            headers=self.headers,
+            json=body,
+            allow_redirects=False,
+        ) as response:
             if response.status not in (200, 201):
-                raise CloudError(f"Data API returned {response.status}. Check the keys and run the session migration.")
+                raise CloudError(
+                    f"Data API returned {response.status}. Check the keys and run the session migration."
+                )
             return await response.json()
 
 
@@ -104,19 +156,35 @@ class Session:
         self.tasks = []
         self.state = {"phase": "pair", "sid": self.sid}
         self.last_frame = -1
-        self.started = time.monotonic()
         self.closed = False
 
     def qr(self):
-        data = dict(project=self.table.project, anon=self.table.anon, sid=self.sid, invite=self.invite,
-                    key=base64.b64encode(self.key).decode())
+        data = dict(
+            project=self.table.project,
+            anon=self.table.anon,
+            sid=self.sid,
+            invite=self.invite,
+            key=base64.b64encode(self.key).decode(),
+        )
         output = io.BytesIO()
-        segno.make(json.dumps(data, separators=(",", ":")), error="m").save(output, kind="svg", scale=6)
+        segno.make(json.dumps(data, separators=(",", ":")), error="m").save(
+            output, kind="svg", scale=6
+        )
         return output.getvalue()
 
     async def start(self):
-        await self.table.request("POST", {"select": "id"}, dict(id=self.sid, invite_hash=hashlib.sha256(self.invite.encode()).hexdigest()))
-        self.tasks = [asyncio.create_task(self.watch()), asyncio.create_task(self.realtime())]
+        await self.table.request(
+            "POST",
+            {"select": "id"},
+            dict(
+                id=self.sid,
+                invite_hash=hashlib.sha256(self.invite.encode()).hexdigest(),
+            ),
+        )
+        self.tasks = [
+            asyncio.create_task(self.watch()),
+            asyncio.create_task(self.realtime()),
+        ]
 
     async def close(self):
         self.closed = True
@@ -131,29 +199,50 @@ class Session:
         if self.state.get("phase") != "live" or self.state.get("pending"):
             raise CloudError("Wait for the phone to finish the previous command.")
         number = self.state["revision"]
-        rows = await self.table.request("PATCH", {
-            **self.where, "revision": f"eq.{number}", "applied": f"eq.{number}",
-            "expires_at": "gt.now", "select": "revision",
-        }, dict(command=data, revision=number + 1))
+        rows = await self.table.request(
+            "PATCH",
+            {
+                **self.where,
+                "revision": f"eq.{number}",
+                "applied": f"eq.{number}",
+                "expires_at": "gt.now",
+                "select": "revision",
+            },
+            dict(command=data, revision=number + 1),
+        )
         if not rows:
             raise CloudError("Session changed. Wait for a fresh observation.")
 
     async def watch(self):
         while not self.closed:
             try:
-                rows = await self.table.request("GET", {
-                    **self.where, "select": "report,revision,applied,invite_hash", "expires_at": "gt.now",
-                })
+                rows = await self.table.request(
+                    "GET",
+                    {
+                        **self.where,
+                        "select": "report,revision,applied,invite_hash",
+                        "expires_at": "gt.now",
+                    },
+                )
                 if not rows:
                     self.state = {"phase": "idle"}
+                    self.invite = self.key = None
                     self.send()
                     return
                 row = rows[0]
                 if row["invite_hash"] is None:
                     self.invite = None
-                self.state = dict(phase="live" if row["report"] else "pair" if self.invite else "claim",
-                                  sid=self.sid, report=row["report"], revision=row["revision"],
-                                  pending=row["applied"] != row["revision"])
+                self.state = dict(
+                    phase="live"
+                    if row["report"]
+                    else "pair"
+                    if self.invite
+                    else "claim",
+                    sid=self.sid,
+                    report=row["report"],
+                    revision=row["revision"],
+                    pending=row["applied"] != row["revision"],
+                )
                 self.send()
             except (CloudError, aiohttp.ClientError, TimeoutError):
                 self.state = {"phase": "retry"}
@@ -175,15 +264,38 @@ class Session:
 
     async def realtime(self):
         url = f"wss://{self.table.project}.supabase.co/realtime/v1/websocket"
-        while not self.closed:
+        while not self.closed and self.state["phase"] != "idle":
             try:
-                async with self.table.client.ws_connect(url, params={"apikey": self.table.anon, "vsn": "1.0.0"}, max_msg_size=400000) as ws:
-                    config = {"broadcast": {"ack": False, "self": False}, "presence": {"enabled": False}, "private": False, "postgres_changes": []}
-                    await ws.send_json(dict(topic=self.topic, event="phx_join", payload=dict(config=config), ref="1"))
+                async with self.table.client.ws_connect(
+                    url,
+                    params={"apikey": self.table.anon, "vsn": "1.0.0"},
+                    max_msg_size=400000,
+                ) as ws:
+                    config = {
+                        "broadcast": {"ack": False, "self": False},
+                        "presence": {"enabled": False},
+                        "private": False,
+                        "postgres_changes": [],
+                    }
+                    await ws.send_json(
+                        dict(
+                            topic=self.topic,
+                            event="phx_join",
+                            payload=dict(config=config),
+                            ref="1",
+                        )
+                    )
                     deadline = time.monotonic() + 15
                     while self.state["phase"] != "idle":
                         if time.monotonic() >= deadline:
-                            await ws.send_json(dict(topic="phoenix", event="heartbeat", payload={}, ref=str(time.monotonic_ns())))
+                            await ws.send_json(
+                                dict(
+                                    topic="phoenix",
+                                    event="heartbeat",
+                                    payload={},
+                                    ref=str(time.monotonic_ns()),
+                                )
+                            )
                             deadline = time.monotonic() + 15
                         try:
                             msg = await ws.receive(timeout=2)
@@ -192,7 +304,10 @@ class Session:
                         if msg.type != WSMsgType.TEXT:
                             break
                         packet = msg.json()
-                        if packet["event"] in ("phx_error", "phx_close") or packet.get("payload", {}).get("status") == "error":
+                        if (
+                            packet["event"] in ("phx_error", "phx_close")
+                            or (packet.get("payload") or {}).get("status") == "error"
+                        ):
                             break
                         self.decode(packet)
             except (aiohttp.ClientError, TimeoutError, ValueError, ConnectionError):
@@ -206,10 +321,13 @@ class Dashboard:
         self.session = None
         self.viewers = set()
         self.lock = asyncio.Lock()
+        self.envelope = KeyEnvelope()
 
     def status(self):
         state = self.session.state if self.session else {"phase": "idle"}
-        return json.dumps(dict(project=self.table.project if self.table else None, **state))
+        return json.dumps(
+            dict(project=self.table.project if self.table else None, **state)
+        )
 
     def publish(self, event=None):
         event = event or self.status()
@@ -219,7 +337,9 @@ class Dashboard:
             queue.put_nowait(event)
 
     async def lifecycle(self, app):
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as client:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=6)
+        ) as client:
             self.client = client
             config = await asyncio.to_thread(vault)
             if config:
@@ -240,7 +360,7 @@ class Dashboard:
             if action == "end":
                 await self.stop()
             elif action == "configure":
-                config = credentials(data)
+                config = credentials(self.envelope.open(data))
                 table = Table(self.client, config)
                 await table.request("GET", {"select": "id", "limit": "0"})
                 await self.stop()
@@ -293,14 +413,20 @@ class Dashboard:
     async def index(self, request):
         return web.FileResponse(DIST / "index.html")
 
+    async def public_key(self, request):
+        return web.Response(body=self.envelope.public())
+
     async def migration(self, request):
-        return web.Response(text=next((ROOT / "supabase/migrations").glob("*.sql")).read_text())
+        return web.Response(
+            text=next((ROOT / "supabase/migrations").glob("*.sql")).read_text()
+        )
 
     def app(self):
         app = web.Application(middlewares=[local], client_max_size=8192)
         app.cleanup_ctx.append(self.lifecycle)
         app.router.add_get("/", self.index)
         app.router.add_get("/migration.sql", self.migration)
+        app.router.add_get("/public-key", self.public_key)
         app.router.add_get("/pair.svg", self.qr)
         app.router.add_get("/live", self.stream)
         app.router.add_post("/api/{operation}", self.action)

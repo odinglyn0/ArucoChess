@@ -23,7 +23,13 @@ class SessionTests(unittest.TestCase):
         raw = nonce + AESGCM(session.key).encrypt(nonce, data, None)
 
         def deliver(value):
-            session.decode(dict(topic=session.topic, event="broadcast", payload=dict(payload=dict(box=base64.b64encode(value)))))
+            session.decode(
+                dict(
+                    topic=session.topic,
+                    event="broadcast",
+                    payload=dict(payload=dict(box=base64.b64encode(value))),
+                )
+            )
 
         deliver(raw[:-1] + bytes([raw[-1] ^ 1]))
         send.assert_not_called()
