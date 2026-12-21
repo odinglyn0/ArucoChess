@@ -5,10 +5,20 @@ import unittest
 from unittest.mock import Mock
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from relay import CloudError, Session, credentials
+from relay import CloudError, Session, Trace, credentials
 
 
 class SessionTests(unittest.TestCase):
+    def test_memory_bound_trace(self):
+        trace = Trace()
+        trace.next_check = float("inf")
+        trace.limit = 200
+        for n in range(50):
+            trace.append(f"camera → dashboard {n}")
+        self.assertLessEqual(trace.used, 200)
+        self.assertEqual(trace.latest("dashboard")["lines"][0], "camera → dashboard 49")
+        self.assertEqual(trace.latest("dashboard 0")["lines"], [])
+
     def test_secret_cannot_be_anon(self):
         secret = "sb_secret_" + secrets.token_urlsafe(32)
         with self.assertRaises(CloudError):

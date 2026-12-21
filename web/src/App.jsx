@@ -10,14 +10,12 @@ import {
   Copy,
   Crosshair,
   Database,
-  Eye,
   Grid2X2,
   KeyRound,
   LockKeyhole,
   QrCode,
   RefreshCw,
   ScanLine,
-  Settings2,
   Smartphone,
   Trash2,
   X,
@@ -37,7 +35,6 @@ const modes = {
   track: ["Live board", Grid2X2],
   register: ["Register tag", ScanLine],
   calibrate: ["Calibrate", Crosshair],
-  preview: ["Camera only", Eye],
 };
 const names = ["a8", "h8", "h1", "a1"];
 const cornerNames = ["Top left", "Top right", "Bottom right", "Bottom left"];
@@ -58,7 +55,7 @@ function Man({ value }) {
   );
 }
 
-function Board({ tags = [], library = [], art = false }) {
+function Board({ tags = [], library = [], art = false, dimensions }) {
   return (
     <div className={"chess " + (art ? "art" : "")}>
       {Array.from({ length: 64 }, (_, i) => {
@@ -70,7 +67,13 @@ function Board({ tags = [], library = [], art = false }) {
         return (
           <div
             key={i}
-            title={square + found.map((t) => " #" + t.id).join("")}
+            title={
+              square +
+              found.map((t) => " #" + t.id).join("") +
+              (dimensions?.cells?.[i]
+                ? " · ≈ " + dimensions.cells[i].join(" × ") + " mm"
+                : "")
+            }
             className={
               ((rank + i) % 2 ? "dark" : "light") +
               (found.length ? " found" : "") +
@@ -316,100 +319,25 @@ function Setup({ run, status, busy, configuring, cancel }) {
   );
 }
 
-function LightSlider({
-  label,
-  field,
-  value,
-  min,
-  max,
-  step,
-  unit,
-  command,
-  disabled,
-}) {
-  const [draft, setDraft] = useState(null);
-  const current = draft ?? value;
-  const send = () => {
-    if (draft != null && draft !== value)
-      command({ type: "lighting", [field]: draft });
-    setDraft(null);
-  };
+function Mesh({ frame }) {
+  const { grid, fit, gridHeld } = frame;
+  if (!grid?.length) return null;
+  if (grid[0]?.length !== 9) return null;
+  const paths = ["", ""];
+  for (let i = 0; i < 144; i++) {
+    const vertical = i >= 72,
+      line = Math.floor((i % 72) / 8),
+      part = i % 8;
+    const a = vertical ? grid[part][line] : grid[line][part];
+    const b = vertical ? grid[part + 1][line] : grid[line][part + 1];
+    const confirmed = !gridHeld && fit?.confidence?.[i] > 0;
+    paths[Number(confirmed)] += "M" + a + "L" + b;
+  }
   return (
-    <label className="slider">
-      <span>
-        {label}
-        <output>
-          {disabled
-            ? "Unavailable"
-            : format(current, field === "torch" ? 0 : 1) + unit}
-        </output>
-      </span>
-      <input
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        disabled={disabled}
-        value={current}
-        onChange={(e) => setDraft(Number(e.target.value))}
-        onPointerUp={send}
-        onKeyUp={send}
-        onPointerCancel={() => setDraft(null)}
-        onBlur={send}
-      />
-    </label>
-  );
-}
-
-function CameraSettings({ report, frame, command, busy }) {
-  const { lighting } = report;
-  if (!lighting) return null;
-  return (
-    <fieldset className="camera-controls" disabled={busy}>
-      <div className="fields">
-        <LightSlider
-          label="Torch"
-          field="torch"
-          value={lighting.torch}
-          min={0}
-          max={100}
-          step={1}
-          unit="%"
-          disabled={!lighting.hasTorch}
-          command={command}
-        />
-        <LightSlider
-          label="Exposure"
-          field="bias"
-          value={lighting.bias}
-          min={lighting.minEV}
-          max={lighting.maxEV}
-          step={0.1}
-          unit=" EV"
-          disabled={lighting.minEV === lighting.maxEV}
-          command={command}
-        />
-      </div>
-      <div className="row">
-        <small>
-          Focus · {frame?.optics?.target || "system"}
-          {frame?.optics?.aperture
-            ? "   ƒ/" +
-              format(frame.optics.aperture) +
-              "   ISO " +
-              format(frame.optics.iso, 0)
-            : ""}
-        </small>
-        {lighting.torch > 0 && (
-          <button
-            className="text"
-            onClick={() => command({ type: "lighting", torch: 0 })}
-          >
-            Torch off
-          </button>
-        )}
-      </div>
-    </fieldset>
+    <g fill="none" strokeWidth="2">
+      <path d={paths[0]} stroke="#fff" opacity=".52" strokeDasharray="7 6" />
+      <path d={paths[1]} stroke="#adfb87" opacity=".9" />
+    </g>
   );
 }
 
@@ -470,11 +398,9 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
           : feed === "blank"
             ? "Video off · telemetry continues without camera images."
             : feed === "redacted"
-              ? report.mode === "preview"
-                ? "Detection is paused. Tags only stays black in Camera only mode."
-                : frame?.tags?.some((tag) => !tag.held)
-                  ? "Only detected tags are visible."
-                  : "No tags in view · choose Grayscale or Colour to see the whole scene."
+              ? frame?.tags?.some((tag) => !tag.held)
+                ? "Only detected tags are visible."
+                : "No tags in view · choose Grayscale or Colour to see the whole scene."
               : "The entire camera view is being sent."}
       </small>
       <div
@@ -503,15 +429,7 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
                     strokeWidth="3"
                   />
                 )}
-                {frame.grid?.map((line, i) => (
-                  <path
-                    key={i}
-                    d={`M${line[0]}L${line[1]} M${line[2]}L${line[3]}`}
-                    stroke="#bdfa78"
-                    strokeOpacity=".7"
-                    strokeWidth="2"
-                  />
-                ))}
+                <Mesh frame={frame} />
                 {frame.tags?.map(
                   ({ id, corners, anchor, duplicate, square, held }, i) => {
                     if (held && masked) return null;
@@ -550,7 +468,6 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
           </>
         )}
       </div>
-      <CameraSettings {...{ report, frame, command, busy }} />
       <div className="stats">
         {[
           ["Corners", (frame?.seen ?? "–") + " / 4"],
@@ -723,171 +640,82 @@ function GuidedCorners({ scan, command, settings }) {
   );
 }
 
-function Controls({ settings, command, frame, calibration = false, scan }) {
-  const tags = frame?.tags || [];
-  const [draft, set] = useState({ holdMs: 450, ...settings });
-  const number = (field, label, min, max, step = 1) => (
-    <label>
-      {label}
-      <input
-        required
-        type="number"
-        value={draft[field]}
-        min={min}
-        max={max}
-        step={step}
-        onChange={(e) => set({ ...draft, [field]: e.target.value })}
-      />
-    </label>
-  );
-  const toggle = (field, label) => (
-    <label className="check">
-      <input
-        type="checkbox"
-        checked={draft[field]}
-        onChange={(e) => set({ ...draft, [field]: e.target.checked })}
-      />
-      {label}
-    </label>
-  );
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        const values = Object.fromEntries(
-          Object.entries(draft).map(([k, v]) => [
-            k,
-            typeof v === "string" ? Number(v) : v,
-          ]),
+function DeviceLog({ sid, logs }) {
+  const [query, setQuery] = useState("");
+  const [data, setData] = useState(null);
+  const [paused, setPaused] = useState(false);
+  useEffect(() => {
+    if (paused) return;
+    const controller = new AbortController();
+    let timer;
+    async function read() {
+      try {
+        const response = await fetch(
+          "/trace?" + new URLSearchParams({ sid, q: query }),
+          { signal: controller.signal },
         );
-        command({
-          type: "configure",
-          settings: { ...values, anchors: draft.anchors.map(Number) },
-        });
-      }}
-    >
-      {calibration ? (
-        <>
-          <GuidedCorners {...{ scan, command, settings }} />
-          {scan?.index == null && (
-            <details className="manual-corners">
-              <summary>Set marker IDs manually</summary>
-              <p>
-                Assign any four unique tags from White’s perspective. The iPhone
-                measures the grid automatically.
-              </p>
-              <div className="fields">
-                {[0, 1, 3, 2].map((i) => {
-                  const visible = tags.some(
-                    (t) =>
-                      t.id === Number(draft.anchors[i]) &&
-                      !t.held &&
-                      !t.duplicate,
-                  );
-                  return (
-                    <label key={names[i]}>
-                      {names[i]} · {cornerNames[i]} {visible ? "· seen" : ""}
-                      <select
-                        value={draft.anchors[i]}
-                        onChange={(e) =>
-                          set({
-                            ...draft,
-                            anchors: draft.anchors.map((v, j) =>
-                              i === j ? Number(e.target.value) : v,
-                            ),
-                          })
-                        }
-                      >
-                        {Array.from({ length: 100 }, (_, id) => id)
-                          .sort(
-                            (a, b) =>
-                              Number(tags.some((t) => t.id === b)) -
-                              Number(tags.some((t) => t.id === a)),
-                          )
-                          .map((id) => (
-                            <option key={id} value={id}>
-                              #{id}
-                              {tags.some((t) => t.id === id && !t.held)
-                                ? " · in view"
-                                : ""}
-                            </option>
-                          ))}
-                      </select>
-                    </label>
-                  );
-                })}
-              </div>
-              <button
-                type="button"
-                className="text"
-                onClick={() =>
-                  set({ ...draft, family: 4, anchors: [90, 91, 92, 93] })
-                }
-              >
-                Use printed set · 90–93
-              </button>
-              <button className="primary full">
-                Apply on iPhone <Check />
-              </button>
-            </details>
-          )}
-          <p>
-            {frame?.fit?.source === "grid"
-              ? "Grid measured · " +
-                frame.fit.points +
-                " anchor points · " +
-                format(frame.fit.rmsSquares, 3) +
-                " squares RMS"
-              : frame?.fit?.source === "anchors"
-                ? "Tracking corners while the phone finds the inner grid"
-                : frame?.fit?.source
-                  ? "Tracking by " + frame.fit.source
-                  : "Looking for the board"}
-          </p>
-        </>
-      ) : (
-        <>
-          <h3>Detector and stream</h3>
-          <div className="fields">
-            <label>
-              Dictionary
-              <select
-                value={draft.family}
-                onChange={(e) =>
-                  set({ ...draft, family: Number(e.target.value) })
-                }
-              >
-                {[4, 5, 6].map((n) => (
-                  <option key={n} value={n}>
-                    {n}×{n} · 100
-                  </option>
-                ))}
-              </select>
-            </label>
-            {number("minPixels", "Min tag (px)", 8, 200)}
-            {number("stableFrames", "Stable frames", 1, 15)}
-            {number("holdMs", "Hold missing tags (ms)", 0, 2000, 1)}
-            {number("fps", "Target FPS", 1, 30)}
-            {number("width", "Width (px)", 320, 1920)}
-            {number("mbps", "Target Mbps", 0.5, 100, 0.5)}
-            {number("quality", "Max quality (%)", 15, 95)}
-            {toggle("refine", "Refine corners")}
-            {toggle("sound", "Detection sounds")}
-          </div>
-        </>
-      )}
-      {!calibration && (
-        <button className="primary full">
-          Apply on iPhone <Check />
+        if (response.ok) setData(await response.json());
+      } catch {
+        if (!controller.signal.aborted) setData(null);
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(read, 800);
+      }
+    }
+    read();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [sid, query, paused]);
+  return (
+    <section className="card logs">
+      <div className="row">
+        <h3>
+          <Activity />
+          Device trace
+        </h3>
+        <small>
+          {data
+            ? format(data.used / 1048576, 2) +
+              " / " +
+              format(data.limit / 1048576, 2) +
+              " MiB"
+            : "Live"}
+        </small>
+      </div>
+      <div className="row trace-tools">
+        <input
+          type="search"
+          aria-label="Filter device trace"
+          placeholder="Filter trace"
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setPaused(false);
+          }}
+        />
+        <button onClick={() => setPaused(!paused)}>
+          {paused ? "Resume" : "Pause"}
         </button>
-      )}
-    </form>
+        {data && (
+          <a
+            href={"/trace?sid=" + encodeURIComponent(sid) + "&download=1"}
+            download="device-trace.txt"
+          >
+            Save
+          </a>
+        )}
+      </div>
+      <pre>
+        {(data?.lines?.length || query ? data?.lines : logs)?.join("\n") ||
+          "No matching events"}
+      </pre>
+    </section>
   );
 }
 
 function Live({ status, frame, image, command, busy }) {
   const { settings, mode, snapshot, pieces: all, logs, error } = status.report;
-  const [panel, setPanel] = useState(null);
   const [overlay, setOverlay] = useState(true);
   const library = all.filter((p) => p.family === settings.family);
   const tags = frame?.tags || [];
@@ -899,9 +727,8 @@ function Live({ status, frame, image, command, busy }) {
           <button
             key={key}
             disabled={busy}
-            className={mode === key && !panel ? "active" : ""}
+            className={mode === key ? "active" : ""}
             onClick={() => {
-              setPanel(null);
               if (key !== "calibrate" || mode !== key)
                 command({ type: "mode", mode: key });
             }}
@@ -910,20 +737,6 @@ function Live({ status, frame, image, command, busy }) {
             {title}
           </button>
         ))}
-        <button
-          className={panel === "stream" ? "active" : ""}
-          onClick={() => setPanel(panel === "stream" ? null : "stream")}
-        >
-          <Settings2 />
-          Settings
-        </button>
-        <button
-          className={panel === "data" ? "active" : ""}
-          onClick={() => setPanel(panel === "data" ? null : "data")}
-        >
-          <Activity />
-          Telemetry
-        </button>
       </nav>
       {error && <div className="notice">{error}</div>}
       <div className="workspace">
@@ -932,28 +745,15 @@ function Live({ status, frame, image, command, busy }) {
             {...{ frame, image, overlay, setOverlay, command, busy }}
             report={status.report}
           />
-          <section className="card logs">
-            <h3>
-              <Activity />
-              Device log
-            </h3>
-            <pre>{logs?.join("\n")}</pre>
-          </section>
+          <DeviceLog key={status.sid} sid={status.sid} logs={logs} />
         </div>
         <div>
           <fieldset className="card" disabled={busy}>
-            {panel === "data" ? (
-              <>
-                <h3>Frame telemetry</h3>
-                <pre>{JSON.stringify(frame, null, 2)}</pre>
-              </>
-            ) : panel === "stream" || mode === "calibrate" ? (
-              <Controls
-                key={panel + JSON.stringify(settings)}
+            {mode === "calibrate" ? (
+              <GuidedCorners
                 settings={settings}
                 frame={frame}
                 command={command}
-                calibration={!panel}
                 scan={
                   frame?.calibration &&
                   frame.seq >= (status.report.latest?.seq ?? 0)
@@ -975,23 +775,49 @@ function Live({ status, frame, image, command, busy }) {
                 <div className="row">
                   <h3>Board position</h3>
                   <span className="badge">
-                    {mode === "preview"
-                      ? "Paused"
-                      : frame?.gridHeld
-                        ? "Holding"
-                        : frame?.fit?.moving
-                          ? "Updating"
-                          : calibrated
-                            ? "Tracking"
-                            : "Finding board"}
+                    {frame?.gridHeld
+                      ? "Holding"
+                      : frame?.fit?.moving
+                        ? "Updating"
+                        : calibrated
+                          ? "Tracking"
+                          : "Finding board"}
                   </span>
                 </div>
-                <Board tags={tags} library={library} />
+                <Board
+                  tags={tags}
+                  library={library}
+                  dimensions={frame?.millimetres}
+                />
+                {frame?.millimetres && (
+                  <div className="measure">
+                    <strong>
+                      ≈ {frame.millimetres.width} × {frame.millimetres.height}{" "}
+                      mm
+                    </strong>
+                    <small>
+                      Typical square ≈ {frame.millimetres.pitch} mm ·{" "}
+                      {frame.millimetres.source}
+                    </small>
+                    <small>Hover over a square for its estimated size</small>
+                  </div>
+                )}
+                {calibrated && (
+                  <small className="mesh-summary">
+                    {frame.gridHeld
+                      ? "Holding last boundaries"
+                      : (frame.fit?.segments ?? 0) +
+                        " / 144 edges measured · " +
+                        (frame.fit?.cells ?? 0) +
+                        " complete squares"}
+                    <br />
+                    Solid edges are measured. Dashed edges are estimated.
+                  </small>
+                )}
                 {!calibrated && (
                   <p>
-                    {mode === "preview"
-                      ? "Detection is paused. Select Live board to resume."
-                      : "The phone looks for the board automatically. Keep the four corners in view."}
+                    The phone looks for the board automatically. Keep the four
+                    corners in view.
                   </p>
                 )}
               </>

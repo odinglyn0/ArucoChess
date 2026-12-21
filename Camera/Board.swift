@@ -190,6 +190,13 @@ final class Board {
   private(set) var scan = CornerScan()
   var onCorner: (Int, Int) -> Void = { _, _ in }
   private var history = TagHistory()
+  private var proposedFamily = 0
+  private var familyVotes = 0
+  private var lastTune = -Double.infinity
+  private var lastDrops = 0
+  private var stableIntervals = 0
+  private var nextIncrease = 0.0
+  private var budget = 2
   private var lastSeen = 0.0
   private var last: Int?
   private var count = 0
@@ -231,6 +238,11 @@ final class Board {
       try db.write(library)
     }
     guard library.settings.valid else { throw BoardError.storage }
+    let old = library.settings
+    library.settings = Settings()
+    library.settings.anchors = old.anchors
+    library.settings.family = old.family
+    library.settings.video = old.video
   }
 
   func resetCapture() {
@@ -254,7 +266,7 @@ final class Board {
     switch cmd["type"] as? String {
     case "mode":
       guard let name = cmd["mode"] as? String,
-        ["track", "register", "calibrate", "preview"].contains(name)
+        ["track", "register", "calibrate"].contains(name)
       else { throw BoardError.invalid }
       scan = CornerScan()
       mode = name
@@ -271,18 +283,6 @@ final class Board {
       }
       try capture(step: step, id: id, now: ProcessInfo.processInfo.systemUptime)
       return
-    case "configure":
-      guard let payload = cmd["settings"] as? [String: Any] else { throw BoardError.invalid }
-      next.settings = try JSONDecoder().decode(
-        Settings.self, from: JSONSerialization.data(withJSONObject: payload))
-      guard next.settings.valid else { throw BoardError.invalid }
-      guard
-        !next.pieces.contains(where: {
-          $0.family == next.settings.family && next.settings.anchors.contains($0.id)
-        })
-      else {
-        throw BoardError.reserved
-      }
     case "assign", "remove":
       guard let id = cmd["id"] as? Int, (0...99).contains(id),
         cmd["family"] as? Int == config.family
@@ -307,13 +307,64 @@ final class Board {
     if cmd["type"] as? String == "assign" { mode = "track" }
   }
 
+  func adapt(
+    at now: Double, tags: [[String: Any]], ms: Double, moving: Bool, network: StreamSample?,
+    lowLight: Bool
+  ) -> String? {
+    guard now - lastTune > 1.5 else { return nil }
+    lastTune = now
+    var tuned = library.settings
+    let heat = ProcessInfo.processInfo.thermalState
+    let hot = heat == .serious || heat == .critical
+    let rtt = network?.rtt ?? 100
+    let dropped = max(0, (network?.drops ?? 0) - lastDrops)
+    lastDrops = network?.drops ?? 0
+    let room = budget < 3 ? (ms < 35 && rtt < 80) : (ms < 19 && rtt < 32)
+    let delivered = !tuned.video || (network?.fps ?? 0) >= max(1, tuned.fps - 1)
+    if hot || ms > 60 || rtt > 200 || dropped >= 2 || (budget == 4 && (ms > 28 || rtt > 55)) {
+      nextIncrease = now + (budget == 4 ? 45 : 10)
+      budget = max(0, budget - 1)
+      stableIntervals = 0
+    } else if room && delivered && dropped == 0 && now >= nextIncrease {
+      stableIntervals = min(10, stableIntervals + 1)
+      if stableIntervals >= (budget == 3 ? 8 : 3) {
+        budget = min(4, budget + 1)
+        stableIntervals = 0
+      }
+    } else {
+      stableIntervals = 0
+    }
+    let fresh = tags.filter { $0["held"] as? Bool != true }
+    let widths = fresh.compactMap { tag -> Double? in
+      guard let corners = tag["corners"] as? [[NSNumber]], corners.count == 4 else { return nil }
+      return hypot(
+        corners[1][0].doubleValue - corners[0][0].doubleValue,
+        corners[1][1].doubleValue - corners[0][1].doubleValue)
+    }
+    let small = widths.min() ?? 20
+    tuned.minPixels = small < 28 ? 8 : small < 60 ? 12 : 16
+    tuned.refine = !hot || small < 32
+    tuned.fps = hot ? 6 : [8, 10, 15, 15, 30][budget]
+    tuned.width = [480, 640, 960, 1280, 1600][budget]
+    tuned.mbps = [1.0, 2.0, 4.0, 6.0, 9.0][budget]
+    tuned.quality = [50, 62, 74, 82, 90][budget]
+    tuned.stableFrames = max(
+      2, Int((Double(tuned.fps) * (moving || lowLight ? 0.26 : 0.17)).rounded()))
+    tuned.holdMs = moving ? 250 : min(900, max(450, 4000 / tuned.fps + (lowLight ? 180 : 0)))
+    tuned.sound = true
+    guard tuned != library.settings else { return nil }
+    library.settings = tuned
+    return
+      "auto · \(tuned.fps) fps · \(tuned.width) px · JPEG \(tuned.quality)% · \(tuned.mbps) Mbps · \(tuned.minPixels) px tags · \(tuned.holdMs ?? 0) ms hold"
+  }
+
   func observe(
     _ buffer: CVPixelBuffer, at now: Double = ProcessInfo.processInfo.systemUptime,
     motion: [String: Any] = [:]
   )
     -> [String: Any]
   {
-    if mode == "preview" { return ["tags": [], "grid": [], "seen": 0] }
+
     let settings = library.settings
     let hold = Double(settings.holdMs ?? 450) / 1000
     let scanning = mode == "register" && snapshot == nil
@@ -322,6 +373,20 @@ final class Board {
       settings: settings.detector.merging(motion) { _, new in new }.merging(["time": now]) {
         _, new in new
       }, capture: scanning && count + 1 >= settings.stableFrames)
+    if let proposal = result.removeValue(forKey: "alternativeFamily") as? Int,
+      snapshot == nil, !scan.ids.contains(where: { $0 != nil }),
+      !library.pieces.contains(where: { $0.family == proposal && settings.anchors.contains($0.id) })
+    {
+      familyVotes = proposedFamily == proposal ? familyVotes + 1 : 1
+      proposedFamily = proposal
+      if familyVotes >= 3 {
+        library.settings.family = proposal
+        familyVotes = 0
+        resetCapture()
+      }
+    } else {
+      familyVotes = 0
+    }
     let tags = result["tags"] as? [[String: Any]] ?? []
     if mode == "calibrate", scan.read(tags, library: library, now: now), let id = scan.candidate {
       do {

@@ -628,13 +628,6 @@ pre {
     font-size: 12px;
   }
 }
-.camera-controls {
-  min-width: 0;
-  margin: 0 0 16px;
-  padding: 0 0 16px;
-  border: none;
-  border-bottom: 1px solid var(--line);
-}
 .screen.blank {
   background: black;
 }
@@ -655,26 +648,6 @@ pre {
 .choice [aria-pressed="true"] {
   background: var(--green);
   color: white;
-}
-.slider span {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-.slider output {
-  font-variant-numeric: tabular-nums;
-  color: var(--muted);
-}
-.slider input {
-  padding: 0;
-  min-height: 26px;
-  accent-color: var(--green);
-}
-.camera-controls .fields {
-  margin: 8px 0;
-  gap: 22px;
 }
 .chess .held .man {
   opacity: 0.62;
@@ -706,20 +679,40 @@ pre {
 .corner-grid [aria-pressed="true"] small {
   color: var(--lime);
 }
-.corner-status,
-.manual-corners {
+.corner-status {
   margin-top: 16px;
   font-size: 14px;
 }
-.manual-corners summary {
-  cursor: pointer;
-  font-weight: 550;
-  padding: 10px 0;
-  border-top: 1px solid var(--line);
-}
-
 @media (max-width: 460px) {
   .choice {
     grid-template-columns: repeat(2, 1fr);
   }
+}
+
+.trace-tools {
+  margin-top: 12px;
+}
+.trace-tools input {
+  min-width: 0;
+  margin: 0;
+}
+.trace-tools button,
+.trace-tools a {
+  padding: 6px;
+}
+.logs pre {
+  max-height: 340px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.mesh-summary {
+  display: block;
+  margin-top: 14px;
+}
+
+.measure {
+  display: grid;
+  gap: 3px;
+  margin-top: 16px;
+  font-variant-numeric: tabular-nums;
 }

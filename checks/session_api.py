@@ -52,7 +52,14 @@ async def verify(env):
     sid = str(uuid.uuid4())
     invite, verifier, token = [secrets.token_urlsafe(32) for _ in range(3)]
     async with aiohttp.ClientSession() as client:
-        await realtime(client, env, sid)
+        for attempt in range(6):
+            try:
+                await realtime(client, env, sid)
+                break
+            except aiohttp.WSServerHandshakeError as error:
+                if error.status not in (502, 503, 504) or attempt == 5:
+                    raise
+                await asyncio.sleep(2)
 
         async def call(method, route, data=None, admin=False, denied=False):
             key = env["SERVICE_ROLE_KEY" if admin else "ANON_KEY"]

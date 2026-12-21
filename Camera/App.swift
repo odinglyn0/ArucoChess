@@ -80,70 +80,199 @@ struct ArucoChessApp: App {
   }
 }
 
+private struct ResourceSampler {
+  private var lastTime = mach_absolute_time()
+  private var ticks: UInt64?
+  private var cpu: Double?
+  private let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
+
+  private func info<T>(_ flavor: Int32, _ target: inout T) -> Bool {
+    var count = mach_msg_type_number_t(MemoryLayout<T>.size / MemoryLayout<integer_t>.size)
+    let capacity = Int(count)
+    return withUnsafeMutablePointer(to: &target) { pointer in
+      pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+        task_info(mach_task_self_, task_flavor_t(flavor), $0, &count) == KERN_SUCCESS
+      }
+    }
+  }
+
+  mutating func next() -> (Double?, Double?) {
+    var workload = task_absolutetime_info_data_t()
+    var memory = task_vm_info_data_t()
+    let now = mach_absolute_time()
+    if info(TASK_ABSOLUTETIME_INFO, &workload) {
+      let total = workload.total_user + workload.total_system
+      if let ticks, total >= ticks, now > lastTime {
+        let instant = min(100, 100 * Double(total - ticks) / Double(now - lastTime) / cores)
+        cpu = (cpu ?? instant) * 0.88 + instant * 0.12
+      }
+      ticks = total
+      lastTime = now
+    } else {
+      cpu = nil
+    }
+    let mb = info(TASK_VM_INFO, &memory) ? Double(memory.phys_footprint) / 1_000_000 : nil
+    return (cpu, mb)
+  }
+}
+
 final class StreamReadout: ObservableObject {
-  @Published var samples = [StreamSample]()
+  struct Point {
+    let time: Double
+    let rtt: Double?
+    let cpu: Double?
+    let mb: Double?
+  }
+
+  @Published var last: StreamSample?
+  @Published private(set) var current: Point?
+  private(set) var points = [Point]()
+  private(set) var limits = [100.0, 25.0, 100.0]
+  private let worker = DispatchQueue(label: "chess.resources", qos: .userInitiated)
+  private var timer: DispatchSourceTimer?
+  private var generation = 0
+  private var latency: Double?
+  private var nextScale = 0.0
+
+  func reset() {
+    generation += 1
+    timer?.cancel()
+    timer = nil
+    current = nil
+    last = nil
+    latency = nil
+    points.removeAll()
+    nextScale = 0
+    limits = [100, 25, 100]
+  }
 
   func append(_ sample: StreamSample) {
-    samples = Array(samples.suffix(84)) + [sample]
+    last = sample
+    guard timer == nil else { return }
+    let epoch = generation
+    var sampler = ResourceSampler()
+    let source = DispatchSource.makeTimerSource(queue: worker)
+    source.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(1))
+    source.setEventHandler { [weak self] in
+      let now = ProcessInfo.processInfo.systemUptime
+      let (cpu, mb) = sampler.next()
+      DispatchQueue.main.async { [weak self] in
+        guard let self, epoch == self.generation else { return }
+        self.add(now: now, cpu: cpu, mb: mb)
+      }
+    }
+    timer = source
+    source.resume()
+  }
+
+  private func add(now: Double, cpu: Double?, mb: Double?) {
+    if let last, now - last.time < 1, let rtt = last.rtt {
+      latency = (latency ?? rtt) * 0.84 + rtt * 0.16
+    } else {
+      latency = nil
+    }
+    let point = Point(time: now, rtt: latency, cpu: cpu, mb: mb)
+    if now - (points.last?.time ?? -1) >= 0.045 {
+      points.append(point)
+      while let first = points.first, now - first.time > 20.2 { points.removeFirst() }
+    }
+    if now >= nextScale {
+      nextScale = now + 0.2
+      let peaks = [
+        points.compactMap(\.rtt).max() ?? 0, points.compactMap(\.cpu).max() ?? 0,
+        points.compactMap(\.mb).max() ?? 0,
+      ]
+      for i in 0..<3 {
+        let unit = [10.0, 5, 25][i]
+        let top = min(i == 1 ? 100.0 : .infinity, max(unit, ceil(peaks[i] * 1.12 / unit) * unit))
+        limits[i] =
+          points.count < 3 ? top : limits[i] + (top - limits[i]) * (top > limits[i] ? 0.7 : 0.15)
+      }
+    }
+    current = point
   }
 }
 
 private struct StreamFooter: View {
   @ObservedObject var readout: StreamReadout
+  private let colours = [Color.white, Color.mint, Color.orange]
 
-  private func metric(_ label: String, _ value: String) -> some View {
+  private func metric(_ label: String, _ value: String, _ colour: Color = .white) -> some View {
     VStack(alignment: .leading, spacing: 3) {
-      Text(label).foregroundStyle(.secondary).font(.caption)
-      Text(value).font(.system(.footnote, design: .monospaced))
+      Text(label).foregroundStyle(.secondary).font(.caption2)
+      Text(value).font(.system(.caption, design: .monospaced)).foregroundStyle(colour)
     }
-    .lineLimit(1).minimumScaleFactor(0.7)
+    .lineLimit(1).minimumScaleFactor(0.65)
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
+  private func number(_ value: Double?) -> String {
+    value.map { String(format: "%.0f", $0) } ?? "–"
+  }
+
   var body: some View {
-    let samples = readout.samples
-    if let last = samples.last {
+    if let last = readout.last {
       VStack(spacing: 10) {
-        HStack(spacing: 6) {
-          metric("RTT · ms", last.rtt.map { String(format: "%.0f", $0) } ?? "–")
-          metric("Video fps", String(last.fps))
+        HStack(spacing: 4) {
+          metric("RTT", number(last.rtt) + "ms")
+          metric("CPU", number(readout.current?.cpu) + "%", colours[1])
+          metric("RAM", number(readout.current?.mb) + "MB", colours[2])
+          metric("FPS", String(last.fps))
           metric("Mbps", String(format: "%.2f", last.mbps))
-          metric("Dropped", String(last.drops))
+          metric("Drops", String(last.drops))
         }
-        let ceiling = max(100, ceil((samples.compactMap(\.rtt).max() ?? 0) / 50) * 50)
-        TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
-          Canvas { context, size in
-            let now = ProcessInfo.processInfo.systemUptime
-            var guides = Path()
-            for fraction in [0.0, 0.5, 1.0] {
-              let y = 2 + fraction * (size.height - 4)
-              guides.move(to: CGPoint(x: 0, y: y))
-              guides.addLine(to: CGPoint(x: size.width, y: y))
+        let limits = readout.limits
+        HStack(spacing: 8) {
+          VStack(alignment: .trailing, spacing: 1) {
+            ForEach(0..<3, id: \.self) { i in
+              Text(number(limits[i]) + ["ms", "%", "MB"][i]).foregroundStyle(colours[i])
             }
-            context.stroke(guides, with: .color(.white.opacity(0.14)), lineWidth: 0.5)
-            var trace = Path()
-            var prior = -Double.infinity
-            for point in samples {
-              guard let ms = point.rtt else {
-                prior = -.infinity
-                continue
-              }
-              let x = size.width * (1 - (now - point.time) / 20)
-              let y = 2 + (size.height - 4) * (1 - ms / ceiling)
-              let target = CGPoint(x: x, y: y)
-              if point.time - prior > 0.75 {
-                trace.move(to: target)
-              } else {
-                trace.addLine(to: target)
-              }
-              prior = point.time
-            }
-            context.stroke(trace, with: .color(.white.opacity(0.85)), lineWidth: 1.4)
+            Spacer(minLength: 0)
+            Text("0").foregroundStyle(.secondary)
           }
-          .clipped()
+          .font(.system(size: 10, design: .monospaced)).frame(width: 50, alignment: .trailing)
+          TimelineView(.animation) { timeline in
+            let time = ProcessInfo.processInfo.systemUptime + timeline.date.timeIntervalSinceNow
+            let points = readout.points
+            let head = readout.current
+            Canvas { context, size in
+              var guides = Path()
+              for fraction in [0.0, 0.5, 1.0] {
+                let y = 2 + fraction * (size.height - 4)
+                guides.move(to: CGPoint(x: 0, y: y))
+                guides.addLine(to: CGPoint(x: size.width, y: y))
+              }
+              context.stroke(guides, with: .color(.white.opacity(0.14)), lineWidth: 0.5)
+              let keys: [KeyPath<StreamReadout.Point, Double?>] = [\.rtt, \.cpu, \.mb]
+              for i in [2, 1, 0] {
+                var trace = Path()
+                var prior = -Double.infinity
+                func draw(_ point: StreamReadout.Point) {
+                  guard let value = point[keyPath: keys[i]] else {
+                    prior = -.infinity
+                    return
+                  }
+                  let target = CGPoint(
+                    x: size.width * (1 - (time - point.time) / 20),
+                    y: 2 + (size.height - 4) * (1 - min(1, value / limits[i])))
+                  if point.time - prior > 0.25 {
+                    trace.move(to: target)
+                  } else {
+                    trace.addLine(to: target)
+                  }
+                  prior = point.time
+                }
+                for point in points { draw(point) }
+                if let head { draw(head) }
+                context.stroke(
+                  trace, with: .color(colours[i].opacity(0.9)),
+                  style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+              }
+            }.clipped()
+          }
         }
-        .frame(height: 40)
-        .accessibilityLabel("Supabase round-trip latency over 20 seconds")
+        .frame(height: 74)
+        .accessibilityLabel("Supabase latency, app CPU and memory over 20 seconds")
       }
       .padding(.top, 14)
     }
@@ -255,7 +384,53 @@ private final class CameraLighting {
     ]
   }
 
-  func apply(_ command: [String: Any]) throws {
+  private var metered = -Double.infinity
+  private var power = 0
+  private var weak = 0
+  private var ev: Float = 0
+
+  func adjust(_ observation: [String: Any], now: Double, acquired: Bool, moving: Bool) -> String? {
+    guard now - metered > 0.85, let level = observation["brightness"] as? Double else { return nil }
+    metered = now
+    let fit = observation["fit"] as? [String: Any]
+    let edges = fit?["segments"] as? Int ?? 0
+    let contrast = observation["contrast"] as? Double ?? 0
+    let glare = observation["glare"] as? Double ?? 0
+    let poor = !acquired || (fit?["source"] != nil && edges < 60)
+    weak = poor ? min(5, weak + 1) : 0
+    let thermal = ProcessInfo.processInfo.thermalState
+    let hot = thermal == .serious || thermal == .critical
+    var next = power
+    if hot {
+      next = 0
+    } else if glare > 0.10 || level > 160 {
+      next = max(0, power - 8)
+    } else if level < 48 || (weak >= 2 && (level < 88 || (contrast < 23 && level < 112))) {
+      next = min(50, power + 8)
+    } else if !poor && level > 125 && contrast > 36 {
+      next = max(0, power - 4)
+    }
+    let bias: Float = glare > 0.10 || level > 180 ? -0.65 : level < 75 && !moving ? 0.5 : 0
+    var changed = false
+    if next != power, next == 0 || lamp?.isTorchAvailable == true {
+      do {
+        try apply(["torch": next])
+        power = next
+        changed = true
+      } catch { return "auto · torch unavailable" }
+    }
+    if ev != bias, let device = camera {
+      let target = min(device.maxExposureTargetBias, max(device.minExposureTargetBias, bias))
+      do {
+        try apply(["bias": NSNumber(value: target)])
+        ev = target
+        changed = true
+      } catch { return "auto · exposure unavailable" }
+    }
+    return changed ? "auto · torch \(power)% · EV \(ev) · luma \(Int(level)) · edges \(edges)" : nil
+  }
+
+  private func apply(_ command: [String: Any]) throws {
     if let percent = command["torch"] as? Int {
       guard (0...100).contains(percent), let device = lamp, device.hasTorch,
         percent == 0 || device.isTorchAvailable
@@ -290,6 +465,157 @@ private final class CameraLighting {
     if torchSet { try? apply(["torch": 0]) }
     if let initialBias { try? apply(["bias": NSNumber(value: initialBias)]) }
     initialBias = nil
+    power = 0
+    weak = 0
+    ev = 0
+    metered = -.infinity
+  }
+}
+
+private struct BoardMeasure {
+  typealias V = SIMD3<Float>
+  struct Viewpoint {
+    let origin: V
+    let rays: [V]
+    let time: Double
+  }
+  private var previous: Viewpoint?
+  private var last: [String: Any]?
+  private var lastTime = -Double.infinity
+  private var next = 0.0
+  private var layout = [Int]()
+
+  private func lengths(_ nodes: [V], method: String) -> [String: Any]? {
+    func distance(_ a: Int, _ b: Int) -> Float { simd_distance(nodes[a], nodes[b]) * 1000 }
+    var width = [Float]()
+    var height = [Float]()
+    for row in 0..<8 {
+      for file in 0..<8 {
+        let i = row * 9 + file
+        width.append((distance(i, i + 1) + distance(i + 9, i + 10)) / 2)
+        height.append((distance(i, i + 9) + distance(i + 1, i + 10)) / 2)
+      }
+    }
+    let sides = (width + height).sorted()
+    let pitch = sides[64]
+    guard pitch.isFinite, pitch > 0, sides[6] > pitch * 0.66, sides[121] < pitch * 1.45 else {
+      return nil
+    }
+    var spansX = [Float]()
+    var spansY = [Float]()
+    for i in 0...8 {
+      spansX.append(distance(i * 9, i * 9 + 8))
+      spansY.append(distance(i, i + 72))
+    }
+    let x = spansX.sorted()[4]
+    let y = spansY.sorted()[4]
+    guard x.isFinite, y.isFinite, abs(x - y) < 0.12 * max(x, y),
+      spansX.allSatisfy({ abs($0 - x) < 0.14 * x }), spansY.allSatisfy({ abs($0 - y) < 0.14 * y })
+    else { return nil }
+    let cells = (0..<64).map { [Int(width[$0].rounded()), Int(height[$0].rounded())] }
+    return [
+      "width": Int(x.rounded()), "height": Int(y.rounded()), "pitch": Int(pitch.rounded()),
+      "cells": cells, "source": method,
+    ]
+  }
+
+  private func triangulate(_ a: Viewpoint, _ b: Viewpoint) -> [V]? {
+    let offset = b.origin - a.origin
+    guard simd_length(offset) > 0.035 else { return nil }
+    var nodes = [V]()
+    for i in 0..<81 {
+      let u = a.rays[i]
+      let v = b.rays[i]
+      let dot = simd_dot(u, v)
+      let determinant = 1 - dot * dot
+      guard determinant > 0.004 else { return nil }
+      let t = (simd_dot(offset, u) - dot * simd_dot(offset, v)) / determinant
+      let s = dot * t - simd_dot(offset, v)
+      guard t > 0, s > 0, t < 10, s < 10 else { return nil }
+      let p = a.origin + t * u
+      let q = b.origin + s * v
+      guard simd_distance(p, q) < max(0.003, 0.008 * s) else { return nil }
+      nodes.append((p + q) * 0.5)
+    }
+    return nodes
+  }
+
+  private func plane(_ frame: ARFrame, _ view: Viewpoint) -> [V]? {
+    guard let points = frame.rawFeaturePoints, points.points.count >= 12 else { return nil }
+    let r = view.rays
+    let a = simd_cross(simd_cross(r[0], r[8]), simd_cross(r[72], r[80]))
+    let b = simd_cross(simd_cross(r[0], r[72]), simd_cross(r[8], r[80]))
+    let normal = simd_normalize(simd_cross(a, b))
+    let directions = [0, 8, 80, 72, 0]
+    let edges = (0..<4).map { simd_cross(r[directions[$0]], r[directions[$0 + 1]]) }
+    guard abs(simd_dot(normal, r[40])) > 0.32 else { return nil }
+    var depths = [Float]()
+    for point in points.points {
+      let relative = point - view.origin
+      guard simd_dot(relative, r[40]) > 0,
+        edges.allSatisfy({ simd_dot($0, relative) * simd_dot($0, r[40]) >= 0 })
+      else { continue }
+      depths.append(simd_dot(relative, normal))
+    }
+    guard depths.count >= 12 else { return nil }
+    depths.sort()
+    let median = depths[depths.count / 2]
+    let tolerance = max(0.004, abs(median) * 0.025)
+    guard depths.filter({ abs($0 - median) < tolerance }).count * 4 >= depths.count * 3 else {
+      return nil
+    }
+    var nodes = [V]()
+    for ray in r {
+      let depth = median / simd_dot(normal, ray)
+      guard depth > 0, depth < 10 else { return nil }
+      nodes.append(view.origin + ray * depth)
+    }
+    return nodes
+  }
+
+  mutating func update(_ frame: ARFrame, meta: [String: Any], anchors: [Int]) -> [String: Any]? {
+    let now = frame.timestamp
+    if anchors != layout {
+      self = BoardMeasure()
+      layout = anchors
+    }
+    guard case .normal = frame.camera.trackingState,
+      meta["gridHeld"] as? Bool != true,
+      let fit = meta["fit"] as? [String: Any], fit["corrected"] as? Bool == true,
+      let grid = meta["grid"] as? [[[NSNumber]]], grid.count == 9
+    else {
+      if now - lastTime > 1 { last = nil }
+      return nil
+    }
+    if now < next { return last }
+    next = now + 0.32
+    let pose = frame.camera.transform
+    let k = frame.camera.intrinsics.inverse
+    var rays = [V]()
+    for row in grid {
+      for p in row where p.count == 2 {
+        let v = k * V(p[0].floatValue, p[1].floatValue, 1)
+        let direction = pose * SIMD4<Float>(v.x, -v.y, -v.z, 0)
+        rays.append(simd_normalize(direction.xyz))
+      }
+    }
+    guard rays.count == 81 else { return nil }
+    let view = Viewpoint(origin: pose.columns.3.xyz, rays: rays, time: now)
+    var estimate: [String: Any]?
+    if let previous, now - previous.time < 8, let points = triangulate(previous, view) {
+      estimate = lengths(points, method: "ARKit parallax")
+    }
+    if previous == nil || now - (previous?.time ?? 0) > 8 || estimate != nil { previous = view }
+    if estimate == nil, let points = plane(frame, view) {
+      estimate = lengths(points, method: "ARKit feature plane")
+    }
+    if let estimate {
+      last = estimate
+      lastTime = now
+    } else if now - lastTime > 2 {
+      last = nil
+    }
+    return last
   }
 }
 
@@ -343,10 +669,16 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   private var link: Link?
   private var scanning = false
   private var events = [String]()
+  private var outbound = [String]()
+  private var announced = false
+  private var priorSource = ""
+  private var lastOptics = ""
+  private var nextLog = 0.0
+  private var lastSampleTime = 0.0
   private let clock: DateFormatter = {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.dateFormat = "HH:mm:ss"
+    formatter.dateFormat = "HH:mm:ss.SSS"
     return formatter
   }()
   private var lastFrame = 0.0
@@ -354,6 +686,9 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   private var feedback = ReadFeedback()
   private let audio = MediaFeedback()
   private var quality = 0.65
+  private var measurement = BoardMeasure()
+  private var network: StreamSample?
+  private var cost = 25.0
   private var summary = [String: Any]()
 
   func resume() {
@@ -423,7 +758,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       if revoke { ResumeTicket.clear() }
       self.link = nil
       self.publishCorner()
-      DispatchQueue.main.async { self.readout.samples = [] }
+      DispatchQueue.main.async { self.readout.reset() }
       self.summary = [:]
       self.board?.resetTracking()
       self.previousPose = nil
@@ -439,13 +774,28 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     self.motion.startDeviceMotionUpdates()
     board?.onCorner = { [weak self] slot, id in
       guard let self, let board = self.board else { return }
+      self.announced = false
       let next = board.scan.index.map { "next · " + CornerScan.labels[$0] } ?? "board saved"
       self.log("\(CornerScan.labels[slot]) #\(id) · " + next)
       if board.library.settings.sound != false {
         do { try self.audio.play(.beep) } catch { self.log("media audio unavailable") }
       }
     }
+    measurement = BoardMeasure()
+    announced = false
+    priorSource = ""
+    lastOptics = ""
+    lastSampleTime = 0
+    outbound.removeAll()
+    network = nil
+    events.removeAll()
+    link.onDrop = { [weak self] in
+      guard let self, self.board?.library.settings.video == true else { return }
+      try? self.audio.play(.chirp)
+    }
+    link.trace = { [weak self] in self?.trace($0) }
     link.onSample = { [weak self] sample in
+      self?.network = sample
       DispatchQueue.main.async { self?.readout.append(sample) }
     }
     link.log = { [weak self] in self?.log($0) }
@@ -461,7 +811,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       self.link?.end()
       self.link = nil
       self.publishCorner()
-      DispatchQueue.main.async { self.readout.samples = [] }
+      DispatchQueue.main.async { self.readout.reset() }
       self.summary = [:]
       self.board?.resetTracking()
       self.previousPose = nil
@@ -482,11 +832,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         self?.log("feed · " + name)
         return
       }
-      if command["type"] as? String == "lighting" {
-        try self?.lighting.apply(command)
-        self?.log("updated lighting")
-        return
-      }
       try self?.board?.command(command)
       self?.publishCorner()
       self?.focus.reset()
@@ -495,7 +840,10 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       self?.log("applied \(command["type"] as? String ?? "command")")
     }
     link.report = { [weak self] in self?.report() ?? [:] }
-    try? self.board?.command(["type": "mode", "mode": ticket?.mode ?? "track"])
+    log("ARKit → detector · camera pose, luma and IMU active")
+    try? self.board?.command([
+      "type": "mode", "mode": ticket?.mode == "preview" ? "track" : ticket?.mode ?? "track",
+    ])
     link.begin()
   }
 
@@ -508,15 +856,21 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     state["feed"] = board.library.settings.video ? feed.rawValue : "blank"
     state["lighting"] = lighting.status
     if board.library.settings.video { state["snapshot"] = board.snapshot }
-    state["logs"] = events
+    state["logs"] = Array(events.prefix(12))
     state["latest"] = summary
     return state
   }
 
+  private func trace(_ text: String) {
+    if outbound.count >= 256 { outbound.removeFirst(32) }
+    outbound.append(clock.string(from: Date()) + "  " + text)
+  }
+
   private func log(_ text: String) {
+    trace(text)
     let stamp = clock.string(from: Date())
     events.insert("\(stamp)  \(text)", at: 0)
-    events = Array(events.prefix(24))
+    events = Array(events.prefix(128))
     let items = events
     DispatchQueue.main.async { self.lines = items }
   }
@@ -555,6 +909,14 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     guard let board, let link, link.authenticated else { return }
     let config = board.library.settings
     guard frame.timestamp - lastFrame >= 1.0 / Double(config.fps) - 0.002 else { return }
+    if config.video && lastSampleTime > 0 {
+      let interval = frame.timestamp - lastSampleTime
+      let missed = min(30, Int(interval * Double(config.fps) + 0.08) - 1)
+      if missed > 0 && interval < 2 {
+        for _ in 0..<missed { link.dropVideo("capture processing behind schedule") }
+      }
+    }
+    lastSampleTime = frame.timestamp
     lastFrame = frame.timestamp
     count += 1
     let start = ProcessInfo.processInfo.systemUptime
@@ -570,7 +932,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     let intrinsics = frame.camera.intrinsics
     var prediction = [String: Any]()
     var moving = omega > 0.15 || acceleration > 0.07
-    if case .normal = frame.camera.trackingState, board.mode != "preview" {
+    if case .normal = frame.camera.trackingState {
       if let previousPose, let previousK {
         let relative = pose.inverse * previousPose
         let r = simd_float3x3(
@@ -593,13 +955,27 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       publishCorner()
       if let error = meta["calibrationError"] as? String { log(error) }
     }
+    meta["millimetres"] = measurement.update(frame, meta: meta, anchors: config.anchors)
     let tags = meta["tags"] as? [[String: Any]] ?? []
     meta["optics"] = focus.update(
       tags: tags, hints: meta.removeValue(forKey: "hints") as? [[NSNumber]] ?? [],
       now: frame.timestamp, hold: Double(config.holdMs ?? 450) / 1000, omega: omega,
-      focal: Double(frame.camera.intrinsics.columns.0.x), enabled: board.mode != "preview")
+      focal: Double(frame.camera.intrinsics.columns.0.x), enabled: true)
     if !hadSnapshot && board.snapshot != nil { log("tag captured") }
     let detectionMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
+    cost = cost * 0.88 + detectionMs * 0.12
+    if let adjustment = lighting.adjust(
+      meta, now: frame.timestamp, acquired: tags.contains { $0["held"] as? Bool != true },
+      moving: moving)
+    {
+      log(adjustment)
+    }
+    if let change = board.adapt(
+      at: frame.timestamp, tags: tags, ms: cost, moving: moving, network: network,
+      lowLight: (meta["brightness"] as? Double ?? 128) < 80)
+    {
+      log(change)
+    }
     if let cue = feedback.update(
       mode: board.mode, snapshot: board.snapshot != nil,
       tags: meta["tags"] as? [[String: Any]] ?? [], library: board.library, now: frame.timestamp)
@@ -634,14 +1010,68 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       meta["quaternion"] = [q.x, q.y, q.z, q.w]
     }
     meta["detectionMs"] = detectionMs
-    summary = meta
-    if count % (config.fps * 5) == 0 {
-      log("frame \(count) · \(board.mode) · \(meta["seen"] ?? 0)/4 corners")
+    let fit = meta["fit"] as? [String: Any] ?? [:]
+    let source = fit["source"] as? String ?? "searching"
+    let edges = fit["segments"] as? Int ?? 0
+    let cells = fit["cells"] as? Int ?? 0
+    let optics = meta["optics"] as? [String: Any] ?? [:]
+    let target = optics["target"] as? String ?? "system"
+    if target != lastOptics {
+      log("focus → " + target)
+      lastOptics = target
     }
-    guard link.canSend, var packet = try? JSONSerialization.data(withJSONObject: meta) else {
-      if config.video { link.dropVideo() }
+    let detected = tags.filter { $0["held"] as? Bool != true }.map { tag in
+      "#\(tag["id"] ?? "?")" + ((tag["square"] as? String).map { "→" + $0 } ?? "")
+    }.joined(separator: " ")
+    let engine = fit["model"] as? String ?? "idle"
+    let inference = fit["inferenceMs"] as? Double ?? 0
+    let frameID = meta["seq"] as? Int ?? 0
+    trace(
+      "ARKit → iPhone · seq \(frameID) · \(meta["tracking"] ?? "?") · "
+        + String(
+          format: "gyro %.2f rad/s · accel %.2f g · exposure %.1f ms", omega, acceleration,
+          camera.exposureDuration * 1000))
+    trace(
+      "ArUco \(config.family)×\(config.family) · \(detected.isEmpty ? "no markers" : detected) · \(source) · \(engine) \(String(format:"%.1f",inference)) ms · \(edges) edges · \(cells) cells"
+    )
+    if let dimensions = meta["millimetres"] as? [String: Any] {
+      trace(
+        "scale · \(dimensions["source"] ?? "ARKit") · ≈ \(dimensions["width"] ?? "?") × \(dimensions["height"] ?? "?") mm"
+      )
+    }
+    if source != priorSource || frame.timestamp >= nextLog {
+      let visible = Set(tags.filter { $0["held"] as? Bool != true }.compactMap { $0["id"] as? Int })
+      let missing = config.anchors.filter { !visible.contains($0) }.map(String.init).joined(
+        separator: ", ")
+      let message =
+        source == "searching"
+        ? "seeking anchors · missing " + missing
+        : "\(source) → \(engine) · \(edges)/144 edges · \(cells) full cells"
+      if priorSource != source || !events.contains(where: { $0.hasSuffix(message) }) {
+        log(message)
+      }
+      priorSource = source
+      nextLog = frame.timestamp + 5
+    }
+    if !announced && fit["corrected"] as? Bool == true && meta["gridHeld"] as? Bool != true {
+      announced = true
+      log("board ready · four anchors and stable square corrections")
+      do { try audio.play(.ready) } catch { log("media audio unavailable") }
+    }
+    summary = meta
+    guard link.canSend else {
+      if config.video {
+        link.dropVideo(link.joined ? "two broadcasts waiting for ack" : "connecting to Realtime")
+      }
       return
     }
+    let lines = Array(outbound.prefix(32))
+    meta["trace"] = lines
+    guard var packet = try? JSONSerialization.data(withJSONObject: meta) else {
+      if config.video { link.dropVideo("invalid frame metadata") }
+      return
+    }
+    outbound.removeFirst(lines.count)
     var hasVideo = false
     packet.append(10)
     if config.video {
@@ -667,7 +1097,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         }
       }
     }
-    if config.video && !hasVideo { link.dropVideo() }
+    if config.video && !hasVideo { link.dropVideo("JPEG failed or exceeded packet budget") }
     link.frame(packet, video: hasVideo)
   }
 }

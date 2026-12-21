@@ -8,6 +8,8 @@
 #include <map>
 #include <memory>
 #import "Detector.h"
+#import <CoreML/CoreML.h>
+#import <QuartzCore/QuartzCore.h>
 
 using namespace cv;
 using namespace cv::aruco;
@@ -28,6 +30,8 @@ static NSArray *pairs(const Points &points) {
     for (auto p : points) [output addObject:@[@(p.x), @(p.y)]];
     return output;
 }
+
+#include "SquareMesh.hpp"
 
 static Point2f centre(const Points &points) {
     Point2f a = points[2] - points[0], b = points[3] - points[1];
@@ -157,6 +161,7 @@ static Mat carryGrid(const Mat &before, const Mat &after, const Mat &prior, cons
 }
 
 struct BoardModel {
+    SquareMesh mesh;
     Points reference;
     std::vector<int> layout;
     double nextScan = 0;
@@ -267,6 +272,11 @@ struct BoardModel {
     bool _refine;
 }
 
+- (instancetype)init {
+    if ((self = [super init])) BoundaryModel::shared();
+    return self;
+}
+
 - (NSString *)marker:(NSInteger)number family:(NSInteger)family {
     if (number < 0 || number >= 100) return @"";
     Mat image;
@@ -294,11 +304,12 @@ struct BoardModel {
     int family = [settings[@"family"] intValue], minimum = [settings[@"minPixels"] intValue];
     bool refine = [settings[@"refine"] boolValue];
     if (!_engine || _family != family || _minimum != minimum || _refine != refine) {
-        _board = BoardModel();
+        if (_family != family) _board = BoardModel();
         DetectorParameters params;
         params.cornerRefinementMethod = refine ? CORNER_REFINE_SUBPIX : CORNER_REFINE_NONE;
         params.minMarkerPerimeterRate = 4.0 * minimum / std::max(gray.cols, gray.rows);
-        _engine = std::make_unique<ArucoDetector>(familyFor(family), params);
+        std::vector<Dictionary> families = {familyFor(4),familyFor(5),familyFor(6)};
+        _engine = std::make_unique<ArucoDetector>(families, params);
         _family = family;
         _minimum = minimum;
         _refine = refine;
@@ -306,7 +317,19 @@ struct BoardModel {
     std::vector<Points> corners;
     std::vector<int> ids;
     std::vector<Points> rejected;
-    _engine->detectMarkers(gray, corners, ids, rejected);
+    std::vector<int> families;
+    _engine->detectMarkersMultiDict(gray, corners, ids, rejected, families);
+    if (families.size()!=ids.size() || corners.size()!=ids.size()) return @{};
+    int votes[3]={};
+    for(int i=(int)ids.size()-1;i>=0;--i) {
+        if(families[i]<0 || families[i]>2) return @{};
+        ++votes[families[i]];
+        if(families[i]+4!=family) {
+            ids.erase(ids.begin()+i);
+            corners.erase(corners.begin()+i);
+        }
+    }
+    int winner=4+(int)(std::max_element(votes,votes+3)-votes);
     std::map<int, int> counts;
     std::map<int, Point2f> locations;
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -326,16 +349,7 @@ struct BoardModel {
     }
     NSMutableDictionary *fit = [NSMutableDictionary dictionary];
     Mat mapping = _board.update(gray, settings, src, points, visible, fit);
-    NSMutableArray *grid = [NSMutableArray array];
-    if (!mapping.empty()) {
-        Mat inverse = mapping.inv();
-        for (int i = 0; i <= 8; ++i) {
-            float t = (float)i;
-            Points projected, lines = {{0,t},{8,t},{t,0},{t,8}};
-            perspectiveTransform(lines, projected, inverse);
-            [grid addObject:pairs(projected)];
-        }
-    }
+    NSArray *grid = _board.mesh.update(gray, mapping, corners, settings, fit, visible.size()==4);
     NSMutableArray *markers = [NSMutableArray array];
     int candidate = -1;
     int candidates = 0;
@@ -350,18 +364,25 @@ struct BoardModel {
             ++candidates;
             candidate = (int)i;
             if (!mapping.empty() && unique) {
-                Points xy;
-                perspectiveTransform(Points{p}, xy, mapping);
-                float x = xy[0].x, y = xy[0].y;
-                item[@"xy"] = @[@(x), @(y)];
-                if (x >= 0 && x < 8 && y >= 0 && y < 8) {
-                    item[@"square"] = [NSString stringWithFormat:@"%c%d", 'a' + int(x), 8 - int(y)];
+                Point2f xy;
+                int file, row;
+                if (_board.mesh.position(p,xy,file,row)) {
+                    item[@"xy"] = @[@(xy.x), @(xy.y)];
+                    item[@"square"] = [NSString stringWithFormat:@"%c%d", 'a'+file, 8-row];
                 }
             }
         }
         [markers addObject:item];
     }
     NSMutableDictionary *output = [@{@"tags": markers, @"grid": grid, @"fit": fit, @"seen": @(src.size())} mutableCopy];
+    if (ids.empty() && votes[winner-4]) output[@"alternativeFamily"]=@(winner);
+    Mat meter;
+    resize(gray,meter,cv::Size(64,36),0,0,INTER_AREA);
+    cv::Scalar average,deviation;
+    meanStdDev(meter,average,deviation);
+    output[@"brightness"]=@(average[0]);
+    output[@"contrast"]=@(deviation[0]);
+    output[@"glare"]=@(countNonZero(meter>238) / (double)meter.total());
     if (candidates == 0) output[@"hints"] = focusHints(gray, rejected, minimum);
     if (capture && candidates == 1) {
         int tag = ids[candidate];

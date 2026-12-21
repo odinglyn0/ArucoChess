@@ -46,6 +46,12 @@ final class BoardTests: XCTestCase {
     try draw([(90, 720, 80), (91, 80, 80), (92, 80, 720), (93, 720, 720), (3, 680, 680)])
     let result = board.observe(image)
     let tags = try XCTUnwrap(result["tags"] as? [[String: Any]])
+    let grid = try XCTUnwrap(result["grid"] as? [[[NSNumber]]])
+    XCTAssertEqual(grid.count, 9)
+    XCTAssertTrue(grid.allSatisfy { $0.count == 9 })
+    let fit = try XCTUnwrap(result["fit"] as? [String: Any])
+    XCTAssertEqual((fit["confidence"] as? [Int])?.count, 144)
+    XCTAssertEqual(fit["corrected"] as? Bool, false)
     XCTAssertEqual(result["seen"] as? Int, 4)
     XCTAssertEqual(tags.count, 5)
     XCTAssertEqual(tags.compactMap { $0["square"] as? String }, ["a1"])
@@ -192,6 +198,20 @@ final class BoardTests: XCTestCase {
     XCTAssertNil(silent.rtt)
     XCTAssertEqual(silent.fps, 0)
     XCTAssertEqual(silent.drops, 1)
+  }
+
+  func testAutomaticCameraControls() throws {
+    let board = try Board(Database(path: ":memory:"))
+    XCTAssertThrowsError(try board.command(["type": "configure", "settings": [:]]))
+    XCTAssertThrowsError(try board.command(["type": "mode", "mode": "preview"]))
+    XCTAssertThrowsError(try board.command(["type": "lighting", "torch": 100]))
+    let poor = StreamSample(time: 2, rtt: 240, fps: 4, mbps: 0.2, drops: 6)
+    _ = board.adapt(at: 2, tags: [], ms: 45, moving: true, network: poor, lowLight: true)
+    XCTAssertLessThan(board.library.settings.fps, 15)
+    XCTAssertTrue(board.library.settings.valid)
+    let good = StreamSample(time: 4, rtt: 15, fps: 30, mbps: 8, drops: 6)
+    _ = board.adapt(at: 4, tags: [], ms: 15, moving: false, network: good, lowLight: false)
+    XCTAssertLessThan(board.library.settings.fps, 15)
   }
 
   func testInvalidConfiguration() throws {

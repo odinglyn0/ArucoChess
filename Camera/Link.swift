@@ -68,12 +68,19 @@ final class Link {
   private var meter = StreamMeter()
   var onSample: (StreamSample) -> Void = { _ in }
 
-  func dropVideo() { meter.drop() }
+  var onDrop: () -> Void = {}
+  var trace: (String) -> Void = { _ in }
+
+  func dropVideo(_ cause: String = "send failed") {
+    meter.drop()
+    trace("video · dropped #\(meter.drops) · " + cause)
+    onDrop()
+  }
 
   private func tick() {
     guard active else { return }
     onSample(meter.sample(at: ProcessInfo.processInfo.systemUptime))
-    queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.tick() }
+    queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.tick() }
   }
 
   private var lastSuccess = Date()
@@ -107,8 +114,15 @@ final class Link {
     var data = body
     data["sid"] = pair.sid.uuidString
     request.httpBody = try? JSONSerialization.data(withJSONObject: data)
+    let started = ProcessInfo.processInfo.systemUptime
+    trace("iPhone → Supabase Data API · chess_" + name)
     client.dataTask(with: request) { bytes, response, _ in
       self.queue.async {
+        guard self.active else { return }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        self.trace(
+          "Data API → iPhone · chess_\(name) · HTTP \(status) · \(Int((ProcessInfo.processInfo.systemUptime-started)*1000)) ms"
+        )
         guard self.active, (response as? HTTPURLResponse)?.statusCode == 200, let bytes else {
           if self.active { completion(nil) }
           return
@@ -128,12 +142,12 @@ final class Link {
   func begin() {
     tick()
     if resuming {
-      log("checking previous session")
+      log("keychain → Supabase · checking session lease")
       pulse()
       return
     }
     let verifier = secret()
-    log("claiming \(pair.domain)")
+    log("QR → Supabase · claiming single-use invite")
     rpc("claim", ["invite": pair.invite, "proof": digest(verifier)]) { ticket in
       guard let code = ticket as? String else {
         self.expired()
@@ -182,6 +196,7 @@ final class Link {
         if let number = row["revision"] as? Int, number > self.revision,
           let cmd = row["command"] as? [String: Any]
         {
+          self.trace("Data API → iPhone · applying revision \(number)")
           self.failure = nil
           do { try self.received(cmd) } catch {
             self.failure = (error as? BoardError)?.rawValue ?? "Invalid settings"
@@ -214,7 +229,9 @@ final class Link {
 
   private func connect() {
     socket?.cancel(with: .goingAway, reason: nil)
-    for frame in pending.values where frame.videoBytes > 0 { dropVideo() }
+    for frame in pending.values where frame.videoBytes > 0 {
+      dropVideo("disconnected before acknowledgement")
+    }
     pending.removeAll()
     lastReply = Date()
     joined = false
@@ -222,6 +239,7 @@ final class Link {
     url.queryItems = [
       URLQueryItem(name: "apikey", value: pair.anon), URLQueryItem(name: "vsn", value: "1.0.0"),
     ]
+    log("iPhone → Supabase Realtime · joining over WSS")
     let task = client.webSocketTask(with: url.url!)
     socket = task
     task.resume()
@@ -239,6 +257,7 @@ final class Link {
       self.queue.async {
         guard self.active, self.socket === task else { return }
         guard case .success(let packet) = outcome else {
+          self.log("Realtime disconnected · retry in 1 s")
           self.joined = false
           self.queue.asyncAfter(deadline: .now() + 1) {
             if self.active && self.socket === task { self.connect() }
@@ -254,9 +273,11 @@ final class Link {
             let ok = (data["payload"] as? [String: Any])?["status"] as? String == "ok"
             if let frame = self.pending.removeValue(forKey: ref) {
               if ok {
+                self.trace(
+                  "Realtime → iPhone · ack \(ref.prefix(6)) · \(Int((now-frame.sent)*1000)) ms")
                 self.meter.acknowledge(sent: frame.sent, at: now, videoBytes: frame.videoBytes)
               } else if frame.videoBytes > 0 {
-                self.dropVideo()
+                self.dropVideo("broadcast rejected")
               }
             }
             if ref == "join" {
@@ -284,6 +305,7 @@ final class Link {
     }
     let message = URLSessionWebSocketTask.Message.string(String(decoding: data, as: UTF8.self))
     if let video { pending[ref] = (ProcessInfo.processInfo.systemUptime, video ? data.count : 0) }
+    if video != nil { trace("iPhone → Realtime · AES-GCM \(ref.prefix(6)) · \(data.count) B") }
     socket.send(message) { error in
       if error != nil {
         self.queue.async {
