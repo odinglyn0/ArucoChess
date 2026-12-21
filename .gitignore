@@ -1,0 +1,11 @@
+.build/
+.DS_Store
+.venv/
+__pycache__/
+node_modules/
+dist/
+*.xcodeproj/
+DerivedData/
+.env
+
+/Models/ChessQ.mlpackage/
