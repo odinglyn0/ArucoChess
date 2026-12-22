@@ -255,107 +255,12 @@ static Mat fromPair(const Mat &gray, const Points &points, const Points &matched
     return result;
 }
 
-static void recoverSmall(const Mat &gray, const std::vector<Points> &rejected, int family,
-                         NSDictionary *heights, std::vector<Points> &corners, std::vector<int> &ids) {
-    if(!heights.count || rejected.empty()) return;
-    Dictionary dictionary=familyFor(family);
-    DetectorParameters params;
-    params.minMarkerPerimeterRate=0.5;
-    params.errorCorrectionRate=0;
-    params.maxErroneousBitsInBorderRate=0;
-    params.cornerRefinementMethod=CORNER_REFINE_SUBPIX;
-    params.perspectiveRemovePixelPerCell=8;
-    ArucoDetector detector(dictionary,params);
-    int attempts=0;
-    for(const auto &q:rejected) {
-        if(q.size()!=4 || !isContourConvex(q)) continue;
-        double area=contourArea(q);
-        if(area<110 || area>1156) continue;
-        double perimeter=arcLength(q,true);
-        if(area*16<0.72*perimeter*perimeter) continue;
-        Point2f p=centre(q);
-        auto overlaps=[&](const Points &tag) { return norm(centre(tag)-p)<0.6*std::sqrt(area); };
-        if(std::any_of(corners.begin(),corners.end(),overlaps)) continue;
-        auto box=boundingRect(q);
-        int pad=std::max(box.width,box.height)/3+2;
-        box=(box+cv::Size(2*pad,2*pad)-cv::Point(pad,pad)) & cv::Rect(0,0,gray.cols,gray.rows);
-        Mat roi=gray(box);
-        cv::Scalar average,deviation;
-        meanStdDev(roi,average,deviation);
-        if(deviation[0]<28) continue;
-        if(++attempts>24) break;
-        Mat large;
-        resize(roi,large,cv::Size(),3,3,INTER_CUBIC);
-        std::vector<Points> decoded;
-        std::vector<int> found;
-        detector.detectMarkers(large,decoded,found);
-        if(found.size()!=1 || !heights[@(found[0])]) continue;
-        auto tag=decoded.front();
-        for(auto &c:tag) c=(c+Point2f(0.5f,0.5f))/3.f+Point2f(box.x-0.5f,box.y-0.5f);
-        if(norm(centre(tag)-p)>0.22*std::sqrt(area)) continue;
-        ids.push_back(found[0]);
-        corners.push_back(tag);
-    }
-}
-
-struct TopProjection {
-    Mat plane;
-    Point2d camera;
-    double height=0, angle=0;
-    bool valid=false;
-
-    void fit(const Points &pixels, NSArray *k) {
-        if(pixels.size()!=81 || k.count!=4) return;
-        Points board;
-        for(int r=0;r<=8;++r) for(int f=0;f<=8;++f) board.emplace_back(f,r);
-        Mat h=findHomography(board,pixels,0);
-        if(h.empty() || !checkRange(h)) return;
-        Mat intrinsics=(Mat_<double>(3,3)<<[k[0] doubleValue],0,[k[2] doubleValue],
-                        0,[k[1] doubleValue],[k[3] doubleValue],0,0,1);
-        Mat frame=intrinsics.inv()*h;
-        Mat x=frame.col(0), y=frame.col(1), t=frame.col(2);
-        double scale=(norm(x)+norm(y))*0.5;
-        if(scale<1e-8 || std::abs(norm(x)-norm(y))>0.15*scale ||
-           std::abs(x.dot(y))>0.12*scale*scale) return;
-        Mat normal=x.cross(y);
-        normal/=norm(normal);
-        height=std::abs(normal.dot(t))/scale;
-        camera=Point2d(-x.dot(t)/(scale*scale),-y.dot(t)/(scale*scale));
-        angle=atan2(height,norm(camera-Point2d(4,4)))*180/CV_PI;
-        plane=h.inv();
-        valid=height>1.0 && height<200 && checkRange(plane) && std::isfinite(angle);
-    }
-
-    bool clearAt(const Mat &gray, NSArray *foot, double z) const {
-        if(foot.count!=2 || z<=0 || z>=height || angle<40) return false;
-        Point2d base([foot[0] doubleValue],[foot[1] doubleValue]);
-        Point2d p=(base-camera*(z/height))*(height/(height-z));
-        Points patch;
-        perspectiveTransform(Points{Point2f(p),Point2f(p.x+0.22,p.y),Point2f(p.x,p.y+0.22)},patch,plane.inv());
-        auto c=patch[0];
-        double extent=std::max(norm(patch[1]-c),norm(patch[2]-c));
-        if(!std::isfinite(extent) || extent<11 || extent>gray.rows/3.0) return false;
-        int r=cvCeil(extent);
-        if(!(c.x>r && c.y>r && c.x<gray.cols-r-1 && c.y<gray.rows-r-1)) return false;
-        Mat roi=gray(cv::Rect(cvRound(c.x)-r,cvRound(c.y)-r,2*r+1,2*r+1));
-        double low,high;
-        minMaxLoc(roi,&low,&high);
-        cv::Scalar mean,sd;
-        meanStdDev(roi,mean,sd);
-        return high-low<65 && sd[0]<12 && mean[0]>12 && mean[0]<242;
-    }
-
-    NSArray *ray(Point2f pixel) const {
-        Points hit;
-        perspectiveTransform(Points{pixel},hit,plane);
-        auto p=hit.front();
-        if(!std::isfinite(p.x) || !std::isfinite(p.y)) return @[];
-        return @[@(p.x),@(p.y),@((camera.x-p.x)/height),@((camera.y-p.y)/height)];
-    }
-};
+#include "Plane.hpp"
+#include "Occupancy.hpp"
 
 struct BoardModel {
     SquareMesh mesh;
+    Plane plane;
     Points reference, anchorShape;
     std::vector<int> layout;
     double nextScan = 0;
@@ -365,7 +270,7 @@ struct BoardModel {
     std::shared_ptr<ScanState> scan = std::make_shared<ScanState>();
 
     Mat update(const Mat &gray, NSDictionary *settings, const Points &centres, const Points &points,
-               const std::vector<int> &visible, NSMutableDictionary *details) {
+               const std::vector<int> &visible, const std::map<int,Points> &extras, NSMutableDictionary *details) {
         double now = [settings[@"time"] doubleValue];
         std::vector<int> ids;
         for (NSNumber *key in settings[@"anchors"]) ids.push_back(key.intValue);
@@ -393,7 +298,10 @@ struct BoardModel {
         }
         {
             std::lock_guard<std::mutex> lock(scan->guard);
-            if (scan->result.size() == 16) reference = std::move(scan->result);
+            if (scan->result.size() == 16) {
+                if (reference.empty() || norm(reference,scan->result,NORM_INF)>0.08) plane=Plane();
+                reference=std::move(scan->result);
+            }
             if (complete && !scan->running && (now >= nextScan || (moved && now >= nextScan - 1.1))) {
                 auto state = scan;
                 Mat input = gray.clone();
@@ -444,6 +352,13 @@ struct BoardModel {
                 details[@"source"] = @"anchors";
             }
         }
+        if (complete && !mapping.empty() && (reference.empty() || [details[@"source"] isEqual:@"grid"])) {
+            plane.learn(extras,mapping);
+        }
+        if (mapping.empty()) {
+            mapping=plane.recover(gray,points,reference.empty() ? anchorShape : reference,visible,extras);
+            if (!mapping.empty()) details[@"source"]=@"surface";
+        }
         if(mapping.empty() && visible.size()==3) {
             if(anchorShape.size()==16) {
                 Points matched;
@@ -486,6 +401,7 @@ struct BoardModel {
                 details[@"source"] = @"inertial";
             }
         }
+        details[@"references"]=plane.report(extras,mapping);
         details[@"moving"] = @(moved);
         previousTime = now;
         prior = mapping;
@@ -495,11 +411,13 @@ struct BoardModel {
 };
 
 @implementation Detector {
+    Occupancy _occupancy;
     BoardModel _board;
     std::unique_ptr<ArucoDetector> _engine;
     int _family;
     int _minimum;
     bool _refine;
+    double _gain;
 }
 
 - (instancetype)init {
@@ -514,7 +432,7 @@ struct BoardModel {
     return png(image);
 }
 
-- (NSDictionary<NSString *, id> *)observe:(CVPixelBufferRef)buffer settings:(NSDictionary<NSString *, id> *)settings capture:(BOOL)capture {
+- (NSDictionary<NSString *, id> *)observe:(CVPixelBufferRef)buffer settings:(NSDictionary<NSString *, id> *)settings {
     if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return @{};
     NSDictionary *result = @{};
     try {
@@ -522,7 +440,12 @@ struct BoardModel {
         Mat gray((int)CVPixelBufferGetHeight(buffer), (int)CVPixelBufferGetWidth(buffer), CV_8UC1,
                  planar ? CVPixelBufferGetBaseAddressOfPlane(buffer, 0) : CVPixelBufferGetBaseAddress(buffer),
                  planar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) : CVPixelBufferGetBytesPerRow(buffer));
-        result = [self analyze:gray settings:settings capture:capture];
+        Mat uv;
+        if (planar && CVPixelBufferGetPlaneCount(buffer)==2) {
+            uv=Mat(gray.rows/2,gray.cols/2,CV_8UC2,CVPixelBufferGetBaseAddressOfPlane(buffer,1),
+                   CVPixelBufferGetBytesPerRowOfPlane(buffer,1));
+        }
+        result = [self analyze:gray uv:uv settings:settings];
     } catch (const cv::Exception &error) {
         result = @{@"problem": [NSString stringWithUTF8String:error.what()]};
     }
@@ -530,7 +453,18 @@ struct BoardModel {
     return result;
 }
 
-- (NSDictionary *)analyze:(const Mat &)gray settings:(NSDictionary *)settings capture:(BOOL)capture {
+- (NSDictionary *)analyze:(const Mat &)raw uv:(const Mat &)uv settings:(NSDictionary *)settings {
+    Mat meter;
+    resize(raw,meter,cv::Size(64,36),0,0,INTER_AREA);
+    cv::Scalar average,deviation;
+    meanStdDev(meter,average,deviation);
+    double target=std::clamp(43.0/std::max(deviation[0],1.0),1.0,1.65);
+    if (average[0]<16 || average[0]>230 || deviation[0]<3) target=1;
+    _gain=_gain>0 ? _gain+0.18*(target-_gain) : target;
+    Mat gray;
+    if (_gain>1.025) raw.convertTo(gray,CV_8U,_gain,average[0]*(1-_gain));
+    else gray=raw;
+
     int family = [settings[@"family"] intValue], minimum = [settings[@"minPixels"] intValue];
     bool refine = [settings[@"refine"] boolValue];
     if (!_engine || _family != family || _minimum != minimum || _refine != refine) {
@@ -573,8 +507,6 @@ struct BoardModel {
             corners.erase(corners.begin()+i);
         }
     }
-    NSDictionary *heights=settings[@"heights"];
-    recoverSmall(gray,rejected,family,heights,corners,ids);
     int winner=4+(int)(std::max_element(votes,votes+3)-votes);
     std::map<int, int> counts;
     std::map<int, Point2f> locations;
@@ -594,7 +526,11 @@ struct BoardModel {
         }
     }
     NSMutableDictionary *fit = [NSMutableDictionary dictionary];
-    Mat mapping = _board.update(gray, settings, src, points, visible, fit);
+    std::map<int,Points> extras;
+    for (size_t i=0;i<ids.size();++i) {
+        if (counts[ids[i]]==1 && ![anchors containsObject:@(ids[i])]) extras[ids[i]]=corners[i];
+    }
+    Mat mapping = _board.update(gray, settings, src, points, visible, extras, fit);
     NSArray *grid = _board.mesh.update(gray, mapping, corners, settings, fit, visible.size()==4);
     if ([fit[@"source"] isEqual:@"two anchors"] && ([fit[@"segments"] intValue]<55 || [fit[@"cells"] intValue]<6)) {
         grid=@[];
@@ -602,15 +538,9 @@ struct BoardModel {
         _board.prior.release();
         _board.mesh.filtered.clear();
     }
-    TopProjection projection;
-    if (grid.count == 9 && ![fit[@"source"] isEqual:@"inertial"]) {
-        projection.fit(_board.mesh.pixels,settings[@"intrinsics"]);
-        if (projection.valid) fit[@"angle"]=@(projection.angle);
-    }
+    bool mapped=grid.count==9 && _board.mesh.pixels.size()==81 && ![fit[@"source"] isEqual:@"inertial"];
+    if(mapped) cameraPose(_board.mesh.pixels,settings[@"intrinsics"],gray,fit);
     NSMutableArray *markers = [NSMutableArray array];
-    int candidate = -1;
-    int candidates = 0;
-
     for (size_t i = 0; i < ids.size(); ++i) {
         int tag = ids[i];
         Point2f p = locations[tag];
@@ -618,61 +548,19 @@ struct BoardModel {
         bool unique = counts[tag] == 1;
         NSMutableDictionary *item = [@{@"id": @(tag), @"corners": pairs(corners[i]), @"anchor": @(anchor),
                                       @"focus": @[@(p.x / gray.cols), @(p.y / gray.rows)], @"duplicate": @(!unique)} mutableCopy];
-        if (!anchor) {
-            ++candidates;
-            candidate = (int)i;
-            float shortest=FLT_MAX;
-            for(int j=0;j<4;++j) shortest=std::min(shortest,(float)norm(corners[i][j]-corners[i][(j+1)%4]));
-            item[@"pixels"]=@(cvRound(shortest));
-            if(unique && projection.valid) {
-                NSArray *ray=projection.ray(p);
-                item[@"ray"]=ray;
-                double z=[heights[@(tag)] doubleValue];
-                if(z>0 && ray.count==4) {
-                    Point2f q([ray[0] doubleValue]+z*[ray[2] doubleValue],
-                              [ray[1] doubleValue]+z*[ray[3] doubleValue]);
-                    Points sensor;
-                    perspectiveTransform(Points{q},sensor,projection.plane.inv());
-                    Point2f xy;
-                    int file,row;
-                    if(_board.mesh.position(sensor.front(),xy,file,row))
-                        item[@"base"]=@[@(xy.x),@(xy.y)];
-                    else item[@"base"]=@[];
-                }
-            }
-        }
         [markers addObject:item];
     }
     NSMutableDictionary *output = [@{@"tags": markers, @"grid": grid, @"fit": fit, @"seen": @(src.size())} mutableCopy];
-    if(projection.valid && src.size()>=3 && [fit[@"segments"] intValue]>=60 && ![settings[@"moving"] boolValue]) {
-        NSDictionary *watch=settings[@"watch"];
-        NSMutableArray *clear=[NSMutableArray array];
-        for(NSNumber *key in watch) {
-            if(!counts[key.intValue] && projection.clearAt(gray,watch[key],[heights[key] doubleValue]))
-                [clear addObject:key];
-        }
-        output[@"clearTags"]=clear;
+    if ([settings[@"tracking"] boolValue]) {
+        bool anchored=mapped && (visible.size()>=3 || [fit[@"source"] isEqual:@"surface"]);
+        _occupancy.update(gray,uv,_board.mesh.pixels,settings,output,anchored);
     }
     if (ids.empty() && votes[winner-4]) output[@"alternativeFamily"]=@(winner);
-    Mat meter;
-    resize(gray,meter,cv::Size(64,36),0,0,INTER_AREA);
-    cv::Scalar average,deviation;
-    meanStdDev(meter,average,deviation);
+    output[@"gain"]=@(_gain);
     output[@"brightness"]=@(average[0]);
     output[@"contrast"]=@(deviation[0]);
     output[@"glare"]=@(countNonZero(meter>238) / (double)meter.total());
-    if (candidates == 0) output[@"hints"] = focusHints(gray, rejected, minimum);
-    if (capture && candidates == 1) {
-        int tag = ids[candidate];
-        Mat crop;
-        Points target = {{0,0},{255,0},{255,255},{0,255}};
-        warpPerspective(gray, crop, getPerspectiveTransform(corners[candidate], target), cv::Size(256,256));
-        Dictionary dict = familyFor(family);
-        const uchar *raw = dict.bytesList.ptr<uchar>(tag);
-        NSMutableArray *bytes = [NSMutableArray array];
-        for (int i = 0; i < (family * family + 7) / 8; ++i) [bytes addObject:@(raw[i])];
-        output[@"snapshot"] = @{@"id": @(tag), @"bytes": bytes, @"image": png(crop)};
-    }
+    if (ids.empty()) output[@"hints"] = focusHints(gray, rejected, minimum);
     return output;
 }
 @end

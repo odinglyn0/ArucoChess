@@ -92,7 +92,7 @@ async def verify(env):
         assert await rpc("redeem", code=code, verifier=verifier, device=sha(token))
         assert not await rpc("redeem", code=code, verifier=verifier, device=sha(token))
         assert not await rpc("pulse", token="wrong", ack=0, observation={})
-        command = dict(type="mode", mode="register")
+        command = dict(type="mode", mode="track")
         update = dict(command=command, revision=1)
         assert await call(
             "PATCH", route + "&revision=eq.0&applied=eq.0", update, admin=True

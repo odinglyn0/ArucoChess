@@ -38,7 +38,6 @@ button,
 a,
 .sql,
 nav,
-.piece-name,
 .check,
 h3,
 .kicker {
@@ -386,7 +385,7 @@ nav .active {
 }
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1.65fr) minmax(350px, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
   gap: 22px;
 }
 .card {
@@ -418,7 +417,6 @@ nav .active {
   height: 100%;
 }
 .stats,
-.picker,
 .fields {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -527,97 +525,6 @@ pre {
   background: #eff6ed;
   border-radius: 20px;
   padding: 5px 10px;
-}
-.assignments .row {
-  flex-wrap: wrap;
-  gap: 14px;
-}
-.assignments small {
-  display: block;
-  margin-top: 6px;
-}
-.table-scroll {
-  overflow-x: auto;
-  margin-top: 24px;
-}
-.assignments table {
-  width: 100%;
-  border-collapse: collapse;
-  text-align: left;
-  white-space: nowrap;
-  font-size: 14px;
-}
-.assignments th,
-.assignments td {
-  border-bottom: 1px solid var(--line);
-  padding: 10px 12px;
-}
-.assignments th {
-  color: var(--muted);
-  font-weight: 500;
-}
-.assignments td:last-child {
-  text-align: right;
-}
-.assignments p {
-  max-width: 70ch;
-  margin: 20px 0 0;
-  color: var(--muted);
-  font-size: 14px;
-}
-.piece-name .man {
-  width: 1.2em;
-}
-.empty {
-  text-align: center;
-  padding: 35px 10px;
-  color: var(--green);
-}
-.empty h3 {
-  justify-content: center;
-  margin-top: 14px;
-}
-.capture {
-  display: flex;
-  align-items: center;
-  gap: 22px;
-  background: #f2f4ee;
-  padding: 18px;
-  border-radius: 12px;
-  margin: 16px 0;
-}
-.capture img {
-  width: 47%;
-  border: 10px solid white;
-}
-.capture h3 {
-  font:
-    600 19px ui-monospace,
-    monospace;
-  margin: 8px 0;
-}
-.picker {
-  grid-template-columns: repeat(6, 1fr);
-  gap: 5px;
-}
-.picker button {
-  padding: 7px 0;
-  background: #eff2ed;
-  border: 1px solid transparent;
-}
-.picker .selected {
-  background: #deefc9;
-  border-color: var(--green);
-}
-
-.tag-scan {
-  border: 0;
-  min-width: 0;
-  padding: 14px 0 0;
-  margin: 0;
-}
-.chess .held .man {
-  opacity: 0.45;
 }
 @media (min-width: 851px) {
   .workspace .position {
@@ -732,13 +639,6 @@ pre {
   background: var(--green);
   color: white;
 }
-.chess .held .man {
-  opacity: 0.62;
-}
-.chess .held {
-  outline: 1px dashed #33493e;
-  outline-offset: -3px;
-}
 .corner-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -798,4 +698,131 @@ pre {
   gap: 3px;
   margin-top: 16px;
   font-variant-numeric: tabular-nums;
+}
+
+.workspace > * {
+  min-width: 0;
+}
+.workspace > .card {
+  margin-bottom: 0;
+}
+.view3d {
+  display: flex;
+  flex-direction: column;
+  min-height: 430px;
+  background: #222528;
+  border-radius: 17px;
+  overflow: hidden;
+  color: #e6e9ec;
+}
+.toolbar,
+.view-tips,
+.move-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.toolbar {
+  padding: 12px 16px;
+}
+.toolbar h3 {
+  margin-right: auto;
+  font-size: 15px;
+  color: inherit;
+}
+.toolbar button {
+  color: #d3d8db;
+  font-size: 13px;
+  padding: 6px 9px;
+  background: #383d42;
+}
+.toolbar svg {
+  width: 15px;
+  height: 15px;
+}
+.canvas {
+  position: relative;
+  flex: 1;
+  display: grid;
+  place-items: center;
+}
+.canvas canvas:not(.axes) {
+  position: absolute;
+  inset: 0;
+  cursor: grab;
+}
+.canvas canvas:active {
+  cursor: grabbing;
+}
+.scene-hud,
+.axes {
+  pointer-events: none;
+  position: absolute;
+  top: 14px;
+  z-index: 1;
+}
+.scene-hud {
+  left: 16px;
+  font:
+    12px/1.65 ui-monospace,
+    monospace;
+  text-shadow: 0 1px 3px #000;
+}
+.scene-hud span {
+  color: #ffb569;
+}
+.axes {
+  right: 10px;
+  height: 74px;
+  width: 74px;
+}
+.view-tips {
+  padding: 12px 16px;
+  font-size: 12px;
+  color: #b7c1c6;
+}
+.game {
+  display: grid;
+  grid-template-columns: minmax(170px, 1fr) minmax(175px, 1fr);
+  align-content: start;
+  gap: 20px;
+  align-self: start;
+}
+.game fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.game .row {
+  flex-wrap: wrap;
+}
+.game .chess {
+  margin: 0;
+}
+.game p {
+  margin: 14px 0 6px;
+}
+.game .moves {
+  white-space: pre-wrap;
+  font:
+    13px/1.6 ui-monospace,
+    monospace;
+  color: var(--muted);
+}
+.move-tools {
+  margin: 14px 0;
+  flex-wrap: wrap;
+}
+.move-tools button {
+  background: #edf2ed;
+  color: var(--green);
+  padding: 8px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+@media (min-width: 851px) and (max-width: 1070px), (max-width: 520px) {
+  .game {
+    grid-template-columns: 1fr;
+  }
 }

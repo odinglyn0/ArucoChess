@@ -89,6 +89,10 @@ final class Link {
   private var failure: String?
   private(set) var joined = false
   var canSend: Bool { joined && pending.count < 2 }
+  var videoBlocked: Bool {
+    let now = ProcessInfo.processInfo.systemUptime
+    return !joined || pending.values.contains { $0.videoBytes > 0 && now - $0.sent > 0.3 }
+  }
   var log: (String) -> Void = { _ in }
   var received: ([String: Any]) throws -> Void = { _ in }
   var report: () -> [String: Any] = { [:] }
