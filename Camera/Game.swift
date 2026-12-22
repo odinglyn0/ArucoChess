@@ -378,13 +378,13 @@ struct Game {
       let occupied = i < 16 || i >= 48
       let texture = activity[i]
       if occupied {
-        if p[i] > 0.7 || texture > 44 { home += 1 }
+        if p[i] > 0.7 || texture >= 32 { home += 1 }
         else if position.squares[i].isEmpty { possible = false }
       } else {
-        if p[i] < 0.3 || texture < 32 && !patterns[i].isEmpty { centre += 1 }
-        if p[i] > 0.8 && (texture >= 40 || patterns[i].isEmpty)
-          || texture > 90 || !position.squares[i].isEmpty && p[i] > 0.45
-        { possible = false }
+        let flat = texture < 32 && !patterns[i].isEmpty
+        if p[i] < 0.3 || flat { centre += 1 }
+        let limit = position.squares[i].isEmpty ? 0.8 : 0.45
+        if texture > 90 || !flat && p[i] > limit { possible = false }
       }
     }
     let verified = reviewing && verifiedOccupancy.count == 64 && now - verifiedStart < 3 && !p.contains(0.5)

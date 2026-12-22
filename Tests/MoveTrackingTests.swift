@@ -248,6 +248,22 @@ final class MoveTrackingTests: XCTestCase {
     XCTAssertEqual(draw.outcome, "Draw · fivefold repetition")
   }
 
+  func testResetWithFlatReflectionOnFormerPawnSquare() throws {
+    var camera = try Camera(["e2e4", "a7a5"])
+    camera.p = Position().squares.map { $0.isEmpty ? 0.01 : 0.99 }
+    camera.p[24] = 0.95
+    camera.patterns[24] = Data(repeating: 100, count: 36)
+    camera.p[8] = 0.08
+    for _ in 0..<18 { _ = camera.read(after: 0.2) }
+    XCTAssertFalse(camera.game.resetDetected)
+    camera.patterns[8] = Data(Array(repeating: UInt8(90), count: 18) + Array(repeating: UInt8(128), count: 18))
+    for _ in 0..<18 { _ = camera.read(after: 0.2) }
+    XCTAssertTrue(camera.game.resetDetected)
+    camera.patterns[24] = camera.patterns[8]
+    _ = camera.read()
+    XCTAssertFalse(camera.game.resetDetected)
+  }
+
   func testMateAndReturnToStart() throws {
     var camera = try Camera(["f2f3", "e7e5", "g2g4", "d8h4"])
     XCTAssertEqual(camera.game.outcome, "Checkmate · Black wins")
