@@ -16,7 +16,8 @@ struct Move {
 
 struct Position {
   static let back = ["R", "N", "B", "Q", "K", "B", "N", "R"]
-  var squares = back.map { "b" + $0 } + Array(repeating: "bP", count: 8)
+  var squares =
+    back.map { "b" + $0 } + Array(repeating: "bP", count: 8)
     + Array(repeating: "", count: 32) + Array(repeating: "wP", count: 8) + back.map { "w" + $0 }
   var side = "w"
   var rights: Set<Int> = [0, 7, 56, 63]
@@ -35,7 +36,8 @@ struct Position {
     }
     next.rights.subtract([move.from, move.to])
     if man == side + "K" { next.rights.subtract(side == "w" ? [56, 63] : [0, 7]) }
-    next.passing = man == side + "P" && abs(move.from - move.to) == 16
+    next.passing =
+      man == side + "P" && abs(move.from - move.to) == 16
       ? (move.from + move.to) / 2 : nil
     next.side = enemy
     return next
@@ -79,8 +81,9 @@ struct Position {
             }
           } else {
             guard squares[j].isEmpty,
-              j == i + step || (j == i + 2 * step && i / 8 == (side == "w" ? 6 : 1)
-                && squares[i + step].isEmpty)
+              j == i + step
+                || (j == i + 2 * step && i / 8 == (side == "w" ? 6 : 1)
+                  && squares[i + step].isEmpty)
             else { continue }
           }
         } else if man == side + "K", i == (side == "w" ? 60 : 4), abs(j - i) == 2 {
@@ -91,7 +94,9 @@ struct Position {
             !attacked(i, by: enemy), !applying(Move(from: i, to: i + d)).attacked(i + d, by: enemy)
           else { continue }
           move.rook = (rook, i + d)
-        } else if !reaches(i, j) { continue }
+        } else if !reaches(i, j) {
+          continue
+        }
         let next = applying(move)
         guard let king = next.squares.firstIndex(of: side + "K"), !next.attacked(king, by: enemy)
         else { continue }
@@ -100,7 +105,9 @@ struct Position {
             move.promotion = piece
             moves.append(move)
           }
-        } else { moves.append(move) }
+        } else {
+          moves.append(move)
+        }
       }
     }
     return moves
@@ -144,15 +151,21 @@ struct Game {
   }
 
   var report: [String: Any] {
-    ["squares": position.squares, "turn": position.side, "ply": moves.count,
-     "recent": Array(moves.suffix(8)), "legal": legal.map(\.notation), "revision": revision,
-     "options": votes >= 3 && pending.count > 1 ? pending : [],
-     "status": legal.isEmpty ? "No legal moves" : status]
+    [
+      "squares": position.squares, "turn": position.side, "ply": moves.count,
+      "recent": Array(moves.suffix(8)), "legal": legal.map(\.notation), "revision": revision,
+      "options": votes >= 3 && pending.count > 1 ? pending : [],
+      "status": legal.isEmpty ? "No legal moves" : status,
+    ]
   }
 
   mutating func read(_ p: [Double], shades: [Double], at now: Double) -> String? {
     guard p.count == 64, shades.count == 64, p.allSatisfy({ (0...1).contains($0) }),
-      shades.allSatisfy({ $0.isFinite }) else { pause("Occupancy unavailable"); return nil }
+      shades.allSatisfy({ $0.isFinite })
+    else {
+      pause("Occupancy unavailable")
+      return nil
+    }
     if now - last > 0.85 || now <= last { pause("Stabilising") }
     last = now
     let old = previous
@@ -170,7 +183,10 @@ struct Game {
       return nil
     }
     if baseline.isEmpty {
-      guard wrong.count <= 2 else { pause("Check position"); return nil }
+      guard wrong.count <= 2 else {
+        pause("Check position")
+        return nil
+      }
       votes += 1
       if votes >= 3 {
         baseline = p
@@ -195,7 +211,7 @@ struct Game {
       guard changes.contains(move.from), p[move.from] < 0.2, p[move.to] > 0.8 else { return false }
       var expected: Set<Int> = [move.from]
       if board[move.to].isEmpty { expected.insert(move.to) }
-      if let (a, b) = move.rook { expected.formUnion([a,b]) }
+      if let (a, b) = move.rook { expected.formUnion([a, b]) }
       if let taken = move.removed { expected.insert(taken) }
       return expected == changes
     }
@@ -211,7 +227,11 @@ struct Game {
       status = candidates.isEmpty ? "Waiting for a legal move" : "Waiting for capture evidence"
       return nil
     }
-    if names != pending { since = now; votes = 0; pending = names }
+    if names != pending {
+      since = now
+      votes = 0
+      pending = names
+    }
     votes += 1
     status = names.count > 1 ? "Choose move" : "Confirming " + names[0]
     guard names.count == 1, votes >= 3, now - since >= 0.32 else { return nil }

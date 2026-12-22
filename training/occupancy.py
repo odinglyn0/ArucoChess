@@ -56,7 +56,7 @@ shape = (8, 3, 100, 100)
 model = Occupancy(onnx.load(source).graph).eval()
 traced = torch.jit.trace(model, torch.zeros(shape), check_trace=False)
 converted = ct.convert(
-    traced, inputs=[ct.TensorType(name="tiles", shape=shape)],
+    traced, inputs=[ct.TensorType(name="tiles", shape=shape, dtype=np.float32)],
     outputs=[ct.TensorType(name="logits", dtype=np.float32)],
     minimum_deployment_target=ct.target.iOS16, convert_to="mlprogram",
 )

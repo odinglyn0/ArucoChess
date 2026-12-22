@@ -417,6 +417,7 @@ struct BoardModel {
     int _family;
     int _minimum;
     bool _refine;
+    double _gain;
 }
 
 - (instancetype)init {
@@ -452,7 +453,18 @@ struct BoardModel {
     return result;
 }
 
-- (NSDictionary *)analyze:(const Mat &)gray uv:(const Mat &)uv settings:(NSDictionary *)settings {
+- (NSDictionary *)analyze:(const Mat &)raw uv:(const Mat &)uv settings:(NSDictionary *)settings {
+    Mat meter;
+    resize(raw,meter,cv::Size(64,36),0,0,INTER_AREA);
+    cv::Scalar average,deviation;
+    meanStdDev(meter,average,deviation);
+    double target=std::clamp(43.0/std::max(deviation[0],1.0),1.0,1.65);
+    if (average[0]<16 || average[0]>230 || deviation[0]<3) target=1;
+    _gain=_gain>0 ? _gain+0.18*(target-_gain) : target;
+    Mat gray;
+    if (_gain>1.025) raw.convertTo(gray,CV_8U,_gain,average[0]*(1-_gain));
+    else gray=raw;
+
     int family = [settings[@"family"] intValue], minimum = [settings[@"minPixels"] intValue];
     bool refine = [settings[@"refine"] boolValue];
     if (!_engine || _family != family || _minimum != minimum || _refine != refine) {
@@ -544,10 +556,7 @@ struct BoardModel {
         _occupancy.update(gray,uv,_board.mesh.pixels,settings,output,anchored);
     }
     if (ids.empty() && votes[winner-4]) output[@"alternativeFamily"]=@(winner);
-    Mat meter;
-    resize(gray,meter,cv::Size(64,36),0,0,INTER_AREA);
-    cv::Scalar average,deviation;
-    meanStdDev(meter,average,deviation);
+    output[@"gain"]=@(_gain);
     output[@"brightness"]=@(average[0]);
     output[@"contrast"]=@(deviation[0]);
     output[@"glare"]=@(countNonZero(meter>238) / (double)meter.total());

@@ -71,6 +71,20 @@ final class BoardTests: XCTestCase {
     XCTAssertEqual(estimate[8][8][1].doubleValue, grid[8][8][1].doubleValue, accuracy: 3)
   }
 
+  func testLowContrastNeedsStableLightAndRecovery() {
+    var trigger = ContrastDrop()
+    XCTAssertFalse(trigger.trigger(contrast: 18, now: 1, available: false))
+    XCTAssertFalse(trigger.trigger(contrast: 18, now: 1.2, available: true))
+    XCTAssertFalse(trigger.trigger(contrast: 18, now: 1.4, available: true))
+    XCTAssertTrue(trigger.trigger(contrast: 18, now: 1.6, available: true))
+    XCTAssertFalse(trigger.trigger(contrast: 18, now: 1.99, available: true))
+    XCTAssertFalse(trigger.trigger(contrast: 18, now: 40, available: true))
+    XCTAssertFalse(trigger.trigger(contrast: 18, now: 40.4, available: true))
+    XCTAssertFalse(trigger.trigger(contrast: 50, now: 41, available: true))
+    XCTAssertFalse(trigger.trigger(contrast: 18, now: 42, available: true))
+    XCTAssertTrue(trigger.trigger(contrast: 18, now: 42.4, available: true))
+  }
+
   func testLocaliseCallout() {
     var callout = Localiser()
     XCTAssertFalse(callout.update(lost: true, now: 0))
@@ -104,10 +118,10 @@ final class BoardTests: XCTestCase {
   }
 
   func testSpecialMoves() throws {
-    let castled = try Game(moves: ["e2e4","e7e5","g1f3","g8f6","f1e2","f8e7","e1g1"])
+    let castled = try Game(moves: ["e2e4", "e7e5", "g1f3", "g8f6", "f1e2", "f8e7", "e1g1"])
     XCTAssertEqual(castled.position.squares[61], "wR")
     XCTAssertEqual(castled.position.squares[62], "wK")
-    let passing = try Game(moves: ["e2e4","a7a5","e4e5","f7f5","e5f6"])
+    let passing = try Game(moves: ["e2e4", "a7a5", "e4e5", "f7f5", "e5f6"])
     XCTAssertEqual(passing.position.squares[29], "")
     XCTAssertEqual(passing.position.squares[21], "wP")
     var promotion = Position()
@@ -150,10 +164,11 @@ final class BoardTests: XCTestCase {
     let board = try Board(db)
     var buffer: CVPixelBuffer?
     CVPixelBufferCreate(nil, 256, 256, kCVPixelFormatType_OneComponent8, nil, &buffer)
-    let report = try XCTUnwrap(board.observe(try XCTUnwrap(buffer))["recognition"] as? [String: Any])
+    let report = try XCTUnwrap(
+      board.observe(try XCTUnwrap(buffer))["recognition"] as? [String: Any])
     let revision = try XCTUnwrap(report["revision"] as? String)
-    try board.command(["type":"move", "move":"e2e4", "revision":revision])
-    XCTAssertThrowsError(try board.command(["type":"undo", "revision":revision]))
+    try board.command(["type": "move", "move": "e2e4", "revision": revision])
+    XCTAssertThrowsError(try board.command(["type": "undo", "revision": revision]))
     XCTAssertEqual(try Board(db).library.moves, ["e2e4"])
   }
 

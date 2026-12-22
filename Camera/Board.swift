@@ -42,7 +42,6 @@ enum BoardError: String, Error {
   case lighting = "Lighting unavailable. Check camera access and phone temperature."
   case storage = "Could not read or write the phone database"
   case invalid = "Invalid command or configuration"
-  case reserved = "An assigned tag cannot be a corner"
   case stale = "Capture changed. Scan the tag again"
 }
 
@@ -233,8 +232,7 @@ final class Board {
     db = database
     library = try db.read()
     game = try Game(moves: library.moves ?? [])
-    if library.settings.anchors == [96, 97, 98, 99] && library.settings.holdMs == nil
-    {
+    if library.settings.anchors == [96, 97, 98, 99] && library.settings.holdMs == nil {
       library.settings.anchors = [90, 91, 92, 93]
       library.settings.holdMs = 450
       try db.write(library)

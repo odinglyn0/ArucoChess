@@ -12,15 +12,14 @@ import {
   Database,
   Grid2X2,
   KeyRound,
-  List,
   LockKeyhole,
   QrCode,
   RefreshCw,
-  Trash2,
   ScanLine,
   Smartphone,
   X,
 } from "lucide-react";
+import Scene from "./Scene";
 import "./style.css";
 
 const pieces = {
@@ -34,7 +33,6 @@ const pieces = {
 const glyph = { K: "♚", Q: "♛", R: "♜", B: "♝", N: "♞", P: "♟" };
 const modes = {
   track: ["Live board", Grid2X2],
-  assigned: ["Assigned pieces", List],
   calibrate: ["Calibrate", Crosshair],
 };
 const names = ["a8", "h8", "h1", "a1"];
@@ -64,21 +62,17 @@ function Board({ recognition, art = false, dimensions }) {
           rank = 8 - Math.floor(i / 8),
           square = file + rank;
         const value = recognition?.squares?.[i];
-        const id = recognition?.ids?.[i];
-        const held = recognition?.held?.includes?.(i);
         const piece = value && value !== "." && value !== "?" ? value : null;
         const label = piece
           ? (piece[0] === "w" ? "White " : "Black ") + pieces[piece[1]]
           : value === "?"
             ? "Uncertain"
-            : value === "."
+            : value === "." || value === ""
               ? "Empty"
               : "Waiting";
         const title = [
           square,
           label,
-          id >= 0 ? "#" + id : null,
-          held ? "Last seen" : null,
           dimensions?.cells?.[i]
             ? "≈ " + dimensions.cells[i].join(" × ") + " mm"
             : null,
@@ -90,9 +84,7 @@ function Board({ recognition, art = false, dimensions }) {
             key={i}
             title={title}
             aria-label={title}
-            className={
-              ((rank + i) % 2 ? "dark" : "light") + (held ? " held" : "")
-            }
+            className={(rank + i) % 2 ? "dark" : "light"}
           >
             {i % 8 === 0 && <small>{rank}</small>}
             {rank === 1 && <small className="file">{file.toUpperCase()}</small>}
@@ -192,12 +184,12 @@ function Setup({ run, status, busy, configuring, cancel }) {
           to live positions<span>.</span>
         </h1>
         <p>
-          Point the iPhone at your chessboard. Each piece carries a unique ArUco
-          tag centred on top. Four corner tags locate the board.
+          Start with a standard chess position. Four corner markers locate the
+          board. The iPhone tracks moves without stickers on the pieces.
         </p>
         <Illustration />
         <div className="caption">
-          <Smartphone size={16} /> Tag detection and mapping run on your iPhone
+          <Smartphone size={16} /> Move tracking and mapping run on your iPhone
         </div>
       </aside>
       <div className="formpanel">
@@ -447,45 +439,6 @@ function Mesh({ frame }) {
   );
 }
 
-function TagTrails({ frame, w, h }) {
-  const prior = useRef(null);
-  const [lines, setLines] = useState([]);
-  useEffect(() => {
-    const time = frame.uptime;
-    const last = prior.current;
-    if (!Number.isFinite(time) || time === last?.time) return;
-    const points = new Map();
-    const additions = [];
-    const continuous = last && time > last.time && time - last.time < 0.26;
-    for (const tag of frame.tags ?? []) {
-      if (tag.anchor || tag.held || tag.duplicate || !tag.focus) continue;
-      const x = tag.focus[0] * w;
-      const y = tag.focus[1] * h;
-      points.set(tag.id, [x, y]);
-      const old = continuous && last.points.get(tag.id);
-      if (!old || Math.hypot(x - old[0], y - old[1]) < 1.5) continue;
-      additions.push({
-        key: tag.id + "-" + time,
-        time,
-        d: "M" + old + "L" + x + "," + y,
-      });
-    }
-    prior.current = { time, points };
-    setLines((previous) =>
-      previous
-        .filter((line) => time >= line.time && time - line.time < 1)
-        .concat(additions),
-    );
-  }, [frame, w, h]);
-  return (
-    <g pointerEvents="none" stroke="#adfb87" strokeWidth="4" strokeLinecap="round">
-      {lines.map(({ key, d }) => (
-        <path key={key} d={d} className="tag-trail" />
-      ))}
-    </g>
-  );
-}
-
 function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
   const { feed } = report;
   const [target, setTarget] = useState(null);
@@ -575,7 +528,6 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
                   />
                 )}
                 <Mesh frame={frame} />
-                <TagTrails frame={frame} w={w} h={h} />
                 {frame.tags?.map(
                   ({ id, corners, anchor, duplicate, held }, i) => {
                     if (held && masked) return null;
@@ -624,8 +576,10 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
           ],
           ["Board", withUnit(frame?.detectionMs, "ms")],
           [
-            "Top tags",
-            frame?.tags?.filter((t) => !t.anchor && !t.held).length ?? "–",
+            "References",
+            (frame?.fit?.references?.filter((t) => t.visible).length ?? 0) +
+              " / " +
+              (frame?.fit?.references?.length ?? 0),
           ],
         ].map(([k, v]) => (
           <div key={k}>
@@ -635,183 +589,6 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
         ))}
       </div>
     </section>
-  );
-}
-
-function AssignedPieces({
-  library,
-  tags,
-  recognition,
-  settings,
-  busy,
-  command,
-}) {
-  const visible = library.filter(({ id }) =>
-    tags.some((t) => t.id === id && !t.held && !t.duplicate),
-  ).length;
-  return (
-    <section className="card assignments">
-      <div className="row">
-        <div>
-          <h3>Assigned pieces</h3>
-          <small>
-            {library.length} saved on iPhone · {visible} visible ·{" "}
-            {settings.family}×{settings.family} dictionary
-          </small>
-        </div>
-        <button
-          className="primary"
-          disabled={busy}
-          onClick={() => command({ type: "mode", mode: "register" })}
-        >
-          <ScanLine /> Register tag
-        </button>
-      </div>
-      {library.length ? (
-        <div className="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Tag</th>
-                <th>Piece</th>
-                <th>Square</th>
-                <th>Read</th>
-                <th aria-label="Actions" />
-              </tr>
-            </thead>
-            <tbody>
-              {[...library]
-                .sort((a, b) => a.id - b.id)
-                .map(({ id, piece, family }) => {
-                  const tag = tags.find((t) => t.id === id && !t.anchor);
-                  const index = recognition?.ids.indexOf(id) ?? -1;
-                  const cell =
-                    index < 0
-                      ? "–"
-                      : "abcdefgh"[index % 8] + (8 - Math.floor(index / 8));
-                  const held = tag?.held || recognition?.held?.includes(index);
-                  const label =
-                    (piece[0] === "w" ? "White " : "Black ") +
-                    pieces[piece[1]].toLowerCase();
-                  return (
-                    <tr key={id}>
-                      <td>
-                        <code>#{id}</code>
-                      </td>
-                      <td>
-                        <div className="piece-name">
-                          <Man value={piece} />
-                          {label}
-                        </div>
-                      </td>
-                      <td>
-                        <b>{cell}</b>
-                      </td>
-                      <td>
-                        {tag?.duplicate
-                          ? "Duplicate ID"
-                          : held
-                            ? "Held"
-                            : tag
-                              ? tag.pixels + " px"
-                              : "Out of view"}
-                      </td>
-                      <td>
-                        <button
-                          className="text"
-                          aria-label={"Remove tag " + id}
-                          disabled={busy}
-                          onClick={() =>
-                            confirm(
-                              "Remove tag #" + id + " from the iPhone?",
-                            ) && command({ type: "remove", id, family })
-                          }
-                        >
-                          <Trash2 />
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <p>No pieces assigned yet. Register one unique tag per piece.</p>
-      )}
-      <p>
-        Centre each tag on top of its piece. The square under the tag centre
-        determines its position.
-      </p>
-    </section>
-  );
-}
-
-function Register({ snapshot, command, settings, library }) {
-  const [piece, setPiece] = useState("wP");
-  if (!snapshot)
-    return (
-      <div className="empty">
-        <ScanLine size={60} />
-        <h3>Show one top tag</h3>
-        <p>
-          Hold one piece close to the camera with its marker facing up. The
-          iPhone captures the tag automatically.
-        </p>
-      </div>
-    );
-  const { id, image, bytes, nonce } = snapshot;
-  return (
-    <>
-      <div className="row">
-        <h3>Tag #{id}</h3>
-        <button
-          className="text"
-          onClick={() => command({ type: "mode", mode: "register" })}
-        >
-          <RefreshCw />
-          Retake
-        </button>
-      </div>
-      <div className="capture">
-        <img src={"data:image/png;base64," + image} alt="Rectified marker" />
-        <div>
-          <small>
-            DICT_{settings.family}X{settings.family}_100
-          </small>
-          <h3>
-            {bytes
-              .map((n) => n.toString(16).padStart(2, "0"))
-              .join(" ")
-              .toUpperCase()}
-          </h3>
-          <code>{bytes.join(" · ")}</code>
-        </div>
-      </div>
-      <div className="picker">
-        {["w", "b"].flatMap((color) =>
-          Object.keys(pieces).map((key) => (
-            <button
-              key={color + key}
-              className={piece === color + key ? "selected" : ""}
-              onClick={() => setPiece(color + key)}
-            >
-              <Man value={color + key} />
-            </button>
-          )),
-        )}
-      </div>
-      <button
-        className="primary full"
-        onClick={() =>
-          command({ type: "assign", id, family: settings.family, nonce, piece })
-        }
-      >
-        {library.some((p) => p.id === id) ? "Replace with" : "Save"}{" "}
-        {piece[0] === "w" ? "white" : "black"} {pieces[piece[1]].toLowerCase()}{" "}
-        on iPhone
-      </button>
-    </>
   );
 }
 
@@ -1028,15 +805,74 @@ function Measurements({ current, history, fit, held }) {
   );
 }
 
+function Moves({ game, command, busy, dimensions }) {
+  const [move, setMove] = useState("");
+  if (!game)
+    return <section className="card">Waiting for the iPhone position</section>;
+  const send = (type) => command({ type, revision: game.revision, move });
+  return (
+    <section className="card game">
+      <Board recognition={game} dimensions={dimensions} />
+      <fieldset disabled={busy}>
+        <div className="row">
+          <h3>Board position</h3>
+          <span className="badge">
+            {game.turn === "w" ? "White" : "Black"} to move
+          </span>
+        </div>
+        <p role="status">{game.status}</p>
+        <div className="moves">
+          {game.recent.join("  ") || "Standard start"}
+        </div>
+        {game.options?.map((name) => (
+          <button
+            key={name}
+            onClick={() =>
+              command({ type: "move", move: name, revision: game.revision })
+            }
+          >
+            {name}
+          </button>
+        ))}
+        <div className="move-tools">
+          <button disabled={!game.ply} onClick={() => send("undo")}>
+            Undo
+          </button>
+          <button
+            onClick={() =>
+              window.confirm(
+                "Reset the saved position to the standard start?",
+              ) && send("newGame")
+            }
+          >
+            New game
+          </button>
+        </div>
+        <details>
+          <summary>Enter a missed move</summary>
+          <div className="move-tools">
+            <select
+              aria-label="Legal move"
+              value={move}
+              onChange={(event) => setMove(event.target.value)}
+            >
+              <option value="">Select move</option>
+              {game.legal.map((name) => (
+                <option key={name}>{name}</option>
+              ))}
+            </select>
+            <button disabled={!move} onClick={() => send("move")}>
+              Apply
+            </button>
+          </div>
+        </details>
+      </fieldset>
+    </section>
+  );
+}
+
 function Live({ status, frame, image, command, busy }) {
-  const {
-    settings,
-    mode,
-    logs,
-    error,
-    snapshot,
-    pieces: all = [],
-  } = status.report;
+  const { settings, mode, logs, error } = status.report;
   const [overlay, setOverlay] = useState(true);
   const [history, setHistory] = useState([]);
   const signature = [status.sid, settings.family, ...settings.anchors].join(
@@ -1059,23 +895,8 @@ function Live({ status, frame, image, command, busy }) {
       return [...old.slice(-7), current];
     });
   }, [signature, current]);
-  const tags = frame?.tags ?? [];
-  const library = all.filter((p) => p.family === settings.family);
-  const recognition = frame?.recognition?.ids ? frame.recognition : null;
-  const registering = mode === "register";
-  const [assigned, setAssigned] = useState(registering);
-  const page =
-    mode === "calibrate"
-      ? mode
-      : registering || assigned
-        ? "assigned"
-        : "track";
-  const smallest = Math.min(
-    ...tags
-      .filter((t) => !t.anchor && !t.held && t.pixels > 0)
-      .map((t) => t.pixels),
-  );
-  const calibrated = !!frame?.grid?.length;
+  const game = frame?.recognition?.legal ? frame.recognition : null;
+  const page = mode === "calibrate" ? mode : "track";
   return (
     <>
       <nav>
@@ -1086,9 +907,7 @@ function Live({ status, frame, image, command, busy }) {
             className={page === key ? "active" : ""}
             aria-pressed={page === key}
             onClick={() => {
-              setAssigned(key === "assigned");
-              const next = key === "assigned" ? "track" : key;
-              if (next !== mode) command({ type: "mode", mode: next });
+              if (key !== mode) command({ type: "mode", mode: key });
             }}
           >
             <Icon />
@@ -1097,123 +916,48 @@ function Live({ status, frame, image, command, busy }) {
         ))}
       </nav>
       {error && <div className="notice">{error}</div>}
-      {page === "assigned" && !registering ? (
-        <AssignedPieces
-          {...{ library, tags, recognition, settings, busy, command }}
+      <div className="workspace">
+        <Feed
+          {...{ frame, image, overlay, setOverlay, command, busy }}
+          report={status.report}
         />
-      ) : (
-        <div className="workspace">
-          <div>
-            <Feed
-              {...{ frame, image, overlay, setOverlay, command, busy }}
-              report={status.report}
+        {page === "calibrate" ? (
+          <fieldset className="card" disabled={busy}>
+            <GuidedCorners
+              settings={settings}
+              command={command}
+              scan={
+                frame?.calibration &&
+                frame.seq >= (status.report.latest?.seq ?? 0)
+                  ? frame.calibration
+                  : status.report.calibration
+              }
             />
-            {!registering && (
-              <Measurements
-                current={current}
-                history={history}
-                fit={frame?.fit}
-                held={frame?.gridHeld}
-              />
-            )}
-            <DeviceLog key={status.sid} sid={status.sid} logs={logs} />
-          </div>
-          <div>
-            <fieldset
-              className={mode !== "calibrate" ? "card position" : "card"}
-              disabled={busy}
-            >
-              {mode === "calibrate" ? (
-                <GuidedCorners
-                  settings={settings}
-                  frame={frame}
-                  command={command}
-                  scan={
-                    frame?.calibration &&
-                    frame.seq >= (status.report.latest?.seq ?? 0)
-                      ? frame.calibration
-                      : status.report.calibration
-                  }
-                />
-              ) : registering ? (
-                <>
-                  <div className="row">
-                    <h3>Register tag</h3>
-                    <button
-                      className="text"
-                      onClick={() => command({ type: "mode", mode: "track" })}
-                    >
-                      Back to pieces
-                    </button>
-                  </div>
-                  <div className="tag-scan">
-                    {status.report.feed === "blank" ? (
-                      <p>
-                        Select Tags only to capture a marker without showing the
-                        room.
-                      </p>
-                    ) : (
-                      <Register {...{ snapshot, command, settings, library }} />
-                    )}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="row">
-                    <h3>Board position</h3>
-                    <span className="badge">
-                      {!calibrated
-                        ? "Finding board"
-                        : (recognition?.count ?? 0) + " placed"}
-                    </span>
-                  </div>
-                  <Board
-                    recognition={recognition}
-                    dimensions={current ?? history.at(-1)}
-                  />
-                  <div className="recognition-state">
-                    {!calibrated ? (
-                      <span>Keep the board and corner markers in view.</span>
-                    ) : (
-                      <>
-                        {recognition?.unassigned > 0 && (
-                          <span>
-                            {recognition.unassigned} unassigned · open Assigned
-                            pieces
-                          </span>
-                        )}
-                        {recognition?.duplicates > 0 && (
-                          <span>
-                            Duplicate IDs · give every piece a different tag
-                          </span>
-                        )}
-                        {recognition?.conflicts > 0 && (
-                          <span>
-                            Multiple tags on one square · check placement
-                          </span>
-                        )}
-                        {recognition?.held?.length > 0 && (
-                          <span>{recognition.held.length} last seen</span>
-                        )}
-                        <small>
-                          {Number.isFinite(smallest)
-                            ? "Smallest visible tag · " +
-                              smallest +
-                              " px" +
-                              (smallest < 24
-                                ? " · move closer for a clearer read"
-                                : "")
-                            : "Waiting for top tags"}
-                        </small>
-                      </>
-                    )}
-                  </div>
-                </>
-              )}
-            </fieldset>
-          </div>
+            <p>
+              Keep four corner markers fixed. Show all four together to learn up
+              to eight extra markers on the same flat surface.
+            </p>
+          </fieldset>
+        ) : (
+          <Scene game={game} frame={frame} />
+        )}
+        {page === "track" && (
+          <Moves
+            key={game?.revision}
+            {...{ game, command, busy }}
+            dimensions={current}
+          />
+        )}
+        <div>
+          <Measurements
+            current={current}
+            history={history}
+            fit={frame?.fit}
+            held={frame?.gridHeld}
+          />
+          <DeviceLog key={status.sid} sid={status.sid} logs={logs} />
         </div>
-      )}
+      </div>
     </>
   );
 }
