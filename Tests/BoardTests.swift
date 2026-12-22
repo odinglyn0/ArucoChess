@@ -88,6 +88,19 @@ final class BoardTests: XCTestCase {
     XCTAssertEqual(estimate[8][8][1].doubleValue, grid[8][8][1].doubleValue, accuracy: 3)
   }
 
+  func testLocaliseCallout() {
+    var callout = Localiser()
+    XCTAssertFalse(callout.update(lost: true, now: 0))
+    XCTAssertFalse(callout.update(lost: true, now: 1))
+    XCTAssertTrue(callout.update(lost: true, now: 1.25))
+    XCTAssertFalse(callout.update(lost: true, now: 3))
+    XCTAssertTrue(callout.update(lost: true, now: 3.4))
+    XCTAssertFalse(callout.update(lost: false, now: 3.5))
+    XCTAssertFalse(callout.update(lost: true, now: 10))
+    XCTAssertFalse(callout.update(lost: false, now: 11))
+    XCTAssertFalse(callout.update(lost: true, now: 11.5))
+  }
+
   func testDropChirpFollowsClockMinutes() {
     var chirp = DropChirp()
     XCTAssertTrue(chirp.allow(at: Date(timeIntervalSince1970: 60)))

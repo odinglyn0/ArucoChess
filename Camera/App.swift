@@ -1170,6 +1170,8 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     {
       log(change)
     }
+    let locked = (meta["grid"] as? [Any])?.count == 9 && meta["gridHeld"] as? Bool != true
+    audio.localisation(lost: board.mode == "track" && link.joined && !locked, now: frame.timestamp)
     if !hadSnapshot && board.snapshot != nil { log("top tag captured") }
     if let cue = feedback.update(
       mode: board.mode, snapshot: board.snapshot != nil,
