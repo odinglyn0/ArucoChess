@@ -1,7 +1,7 @@
 import AVFoundation
 
 enum Cue {
-  case beep, buzz, chirp, ready
+  case beep, buzz, chirp, ready, whoop
 }
 
 struct DropChirp {
@@ -12,6 +12,52 @@ struct DropChirp {
     guard lastMinute != minute else { return false }
     lastMinute = minute
     return true
+  }
+}
+
+struct BitrateAlert {
+  private var history = [StreamSample]()
+  private var slowingSince: Double?
+  private var lastWarning = -Double.infinity
+  private var latched = false
+  private var healthySince: Double?
+
+  mutating func update(_ sample: StreamSample, blocked: Bool) -> Bool {
+    let now = sample.time
+    if let last = history.last, now - last.time > 1 {
+      history.removeAll()
+      slowingSince = nil
+    }
+    history.removeAll { now - $0.time > 6 }
+    history.append(sample)
+    let baseline = history.filter { now - $0.time >= 1.5 && $0.fps > 0 }
+    guard let first = baseline.first, now - first.time >= 2.5 else {
+      slowingSince = nil
+      return false
+    }
+    let rate = baseline.reduce(0.0) { $0 + $1.mbps } / Double(baseline.count)
+    let delays = baseline.compactMap(\.rtt)
+    let typical = delays.reduce(0, +) / Double(max(1, delays.count))
+    let slow = blocked || (sample.rtt ?? 0) > max(95, typical * 1.7)
+    let dropping = rate > 0 && sample.mbps < rate * 0.60
+    if slow && dropping {
+      healthySince = nil
+      if slowingSince == nil { slowingSince = now }
+      if !latched && now - (slowingSince ?? now) >= 1 && now - lastWarning >= 30 {
+        lastWarning = now
+        latched = true
+        return true
+      }
+    } else {
+      slowingSince = nil
+      if !slow && sample.fps > 0 {
+        if healthySince == nil { healthySince = now }
+        if now - (healthySince ?? now) >= 2 { latched = false }
+      } else {
+        healthySince = nil
+      }
+    }
+    return false
   }
 }
 
@@ -66,6 +112,7 @@ final class MediaFeedback {
   private let status = AVAudioPlayerNode()
   private lazy var chirp = tone(.chirp)
   private lazy var ready = tone(.ready)
+  private lazy var whoop = tone(.whoop)
   private var quietUntil = 0.0
   private let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
   private lazy var beep = tone(.beep)
@@ -86,6 +133,7 @@ final class MediaFeedback {
     case .buzz: duration = 0.32
     case .chirp: duration = 0.105
     case .ready: duration = 1.16
+    case .whoop: duration = 0.59
     }
     let notes = [(0.0, 369.99), (0.135, 554.37), (0.27, 739.99), (0.45, 932.33), (0.67, 1108.73)]
     let size = AVAudioFrameCount(duration * format.sampleRate)
@@ -101,6 +149,11 @@ final class MediaFeedback {
       case .beep: signal = 0.98 * sin(phase * 1760)
       case .buzz: signal = 0.72 * tanh(3 * sin(phase * 195)) * (0.75 + 0.25 * sin(phase * 32))
       case .chirp: signal = 0.96 * sin(phase * (3250 - 8800 * t))
+      case .whoop:
+        let u = t < 0.33 ? t : t - 0.33
+        let gain = max(0, min(1, u / 0.02, (0.26 - u) / 0.055))
+        let angle = 2 * Double.pi * (390 * u + 1250 * u * u)
+        signal = gain * (0.74 * sin(angle) + 0.12 * sin(2 * angle))
       case .ready:
         var mix = 0.0
         for (start, frequency) in notes where t >= start {
@@ -122,6 +175,7 @@ final class MediaFeedback {
     let now = ProcessInfo.processInfo.systemUptime
     if cue == .chirp && (now < quietUntil || !drops.allow(at: Date())) { return }
     if cue == .ready { quietUntil = now + 1.2 }
+    if cue == .whoop { quietUntil = max(now, quietUntil) + 0.6 }
     if !engine.isRunning {
       let session = AVAudioSession.sharedInstance()
       try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -129,16 +183,17 @@ final class MediaFeedback {
       active = true
       try engine.start()
     }
-    let voice = cue == .ready || cue == .chirp ? status : player
+    let voice = cue == .ready || cue == .chirp || cue == .whoop ? status : player
     let buffer: AVAudioPCMBuffer
     switch cue {
     case .beep: buffer = beep
     case .buzz: buffer = buzz
     case .ready: buffer = ready
     case .chirp: buffer = chirp
+    case .whoop: buffer = whoop
     }
     voice.volume = 1
-    voice.scheduleBuffer(buffer, at: nil, options: .interrupts)
+    voice.scheduleBuffer(buffer, at: nil, options: cue == .whoop ? [] : .interrupts)
     voice.play()
   }
 

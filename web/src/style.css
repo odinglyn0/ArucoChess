@@ -799,3 +799,14 @@ pre {
   margin-top: 16px;
   font-variant-numeric: tabular-nums;
 }
+
+.tag-trail {
+  animation: tag-fade 1s linear forwards;
+}
+@keyframes tag-fade {
+  from { opacity: 0.95; }
+  to { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tag-trail { display: none; }
+}

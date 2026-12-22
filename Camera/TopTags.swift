@@ -54,33 +54,37 @@ struct TopTags {
   private struct Track {
     var fit = HeightFit()
     var square: Int?
-    var foot: [Double]?
+    var footprint: [Double]?
     var pending: Int?
     var streak = 0
     var started = 0.0
     var observed = -Double.infinity
     var confirmed = -Double.infinity
+    var weakFrames = 0
     var clearSince: Double?
     var clearFrames = 0
     var lastClear = -Double.infinity
 
-    mutating func clearEvidence(_ clear: Bool, now: Double) -> Bool {
-      if !clear || now - lastClear > 0.4 {
+    mutating func clearEvidence(_ clear: Bool, uncertain: Bool, now: Double) -> Bool {
+      if (!clear && !uncertain) || now - lastClear > 0.45 {
         clearSince = nil
         clearFrames = 0
+        weakFrames = 0
       }
-      guard clear else { return false }
+      guard clear || uncertain else { return false }
       if clearSince == nil { clearSince = now }
       lastClear = now
-      clearFrames += 1
-      return clearFrames >= 8 && now - (clearSince ?? now) >= 1.5
+      weakFrames += 1
+      clearFrames = clear ? clearFrames + 1 : 0
+      let elapsed = now - (clearSince ?? now)
+      return (clearFrames >= 4 && elapsed >= 0.55) || (weakFrames >= 8 && elapsed >= 1.6)
     }
   }
 
   private var tracks = [Int: Track]()
   private var reads = [Int: (time: Double, count: Int)]()
 
-  var watch: [Int: [Double]] { tracks.compactMapValues { $0.foot } }
+  var watch: [Int: [Double]] { tracks.compactMapValues { $0.footprint } }
 
   mutating func forget(_ id: Int) {
     tracks[id] = nil
@@ -117,6 +121,9 @@ struct TopTags {
     let segments = fit?["segments"] as? Int ?? 0
     let reliable = anchors >= 3 && segments >= 40
     let located = anchors >= 3 || (anchors == 2 && segments >= 55)
+    let steady = (anchors == 4 || reliable) && fit?["moving"] as? Bool != true
+    let uncertain = Set(meta.removeValue(forKey: "uncertainTags") as? [Int] ?? [])
+    let present = Set(meta.removeValue(forKey: "presentTags") as? [Int] ?? [])
     let clear = Set(meta.removeValue(forKey: "clearTags") as? [Int] ?? [])
     var changed = false
     var learning = 0
@@ -126,11 +133,14 @@ struct TopTags {
     var tags = [[String: Any]]()
     var nextReads = [Int: (time: Double, count: Int)]()
     var absent = clear
+    var removed = [Int]()
+    var recovered = [Int]()
     for var tag in meta["tags"] as? [[String: Any]] ?? [] {
       guard tag["anchor"] as? Bool == false, let id = tag["id"] as? Int else {
         tags.append(tag)
         continue
       }
+      let footprint = tag.removeValue(forKey: "footprint") as? [Double]
       absent.remove(id)
       guard tag["held"] as? Bool != true, (tag["pixels"] as? Int ?? 10) >= 10 else { continue }
       guard tag["duplicate"] as? Bool != true else {
@@ -180,6 +190,9 @@ struct TopTags {
           let low = index(p + d * range.lowerBound)
           candidate = low == index(p + d * range.upperBound) ? low : nil
         }
+        if item.height != nil, xy.x >= 0, xy.y >= 0, xy.x < 8, xy.y < 8 {
+          tag["motionXY"] = [xy.x, xy.y]
+        }
         if let candidate {
           if track.pending != candidate {
             track.pending = candidate
@@ -191,7 +204,8 @@ struct TopTags {
           if stable || track.square == candidate {
             track.square = candidate
             track.confirmed = now
-            track.foot = [xy.x, xy.y]
+            track.footprint = footprint
+            if tag["recovered"] as? Bool == true { recovered.append(id) }
             current.insert(id)
             tag["square"] = name(candidate)
             tag["xy"] = [xy.x, xy.y]
@@ -211,7 +225,12 @@ struct TopTags {
     for (id, var track) in tracks {
       guard let square = track.square else { continue }
       let replaced = occupied.contains(square) && !current.contains(id)
-      if replaced || track.clearEvidence(reliable && absent.contains(id), now: now) {
+      if steady && present.contains(id) { track.confirmed = now }
+      if replaced
+        || track.clearEvidence(
+          steady && absent.contains(id), uncertain: steady && uncertain.contains(id), now: now)
+      {
+        removed.append(id)
         tracks[id] = nil
         continue
       }
@@ -242,6 +261,7 @@ struct TopTags {
         "squares": codes, "ids": ids, "count": count, "held": held.sorted(), "learning": learning,
         "unassigned": unassigned, "duplicates": duplicates, "conflicts": conflicts,
         "unknown": unassigned + duplicates + conflicts,
+        "recovered": recovered.sorted(), "cleared": removed.sorted(), "matched": present.sorted(),
       ] as [String: Any]
     return changed
   }

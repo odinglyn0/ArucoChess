@@ -100,7 +100,7 @@ final class BoardTests: XCTestCase {
     @discardableResult
     mutating func read(
       _ time: Double, id: Int? = nil, x: Double = 4.5, clear: [Int] = [],
-      duplicate: Bool = false, seen: Int = 4
+      duplicate: Bool = false, seen: Int = 4, matched: [Int] = [], uncertain: [Int] = []
     ) -> [Int] {
       var tags = [[String: Any]]()
       if let id {
@@ -109,6 +109,7 @@ final class BoardTests: XCTestCase {
       }
       var meta: [String: Any] = [
         "fit": ["segments": 120], "seen": seen, "tags": tags, "clearTags": clear,
+        "presentTags": matched, "uncertainTags": uncertain,
       ]
       _ = tracker.update(&meta, library: &library, now: time)
       published = (meta["tags"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? Int }
@@ -152,6 +153,60 @@ final class BoardTests: XCTestCase {
     XCTAssertEqual(scene.read(6)[44], 5)
     for i in 1...12 { scene.read(6 + Double(i) * 0.16, clear: [5]) }
     XCTAssertEqual(scene.read(8)[44], -1)
+  }
+
+  func testLiftClearsEvenWhenBackgroundHasTexture() {
+    var scene = Scene()
+    scene.place(4, at: 0)
+    for i in 0..<18 {
+      XCTAssertEqual(scene.read(1 + Double(i) * 0.1, matched: [4])[44], 4)
+      XCTAssertTrue(scene.held.isEmpty)
+    }
+    for i in 0..<10 { scene.read(3 + Double(i) * 0.1, uncertain: [4]) }
+    XCTAssertEqual(scene.read(4, matched: [4])[44], 4)
+    for i in 0..<19 { scene.read(5 + Double(i) * 0.1, uncertain: [4]) }
+    XCTAssertEqual(scene.read(7)[44], -1)
+    scene.place(5, at: 8)
+    for i in 0..<5 { scene.read(9 + Double(i) * 0.15, clear: [5]) }
+    XCTAssertEqual(scene.read(10)[44], -1)
+  }
+
+  func testRetryMissingTagAlongsideReadablePiece() {
+    var planner = FocusPlanner()
+    let fresh: [String: Any] = ["id": 5, "focus": [0.2, 0.3]]
+    let retry: [[NSNumber]] = [[0.7, 0.8, 4]]
+    XCTAssertEqual(planner.next(tags: [fresh], hints: [], now: 1, hold: 0.45)?.1, "tag #5")
+    XCTAssertEqual(planner.next(tags: [fresh], hints: retry, now: 2, hold: 0.45)?.1, "retry #4")
+    XCTAssertNil(planner.next(tags: [fresh], hints: retry, now: 2.1, hold: 0.45))
+  }
+
+  func testShortExposureRequiresFreshMotion() {
+    var motion = TagMotion()
+    func tag(_ x: Double, held: Bool = false) -> [[String: Any]] {
+      [["id": 4, "motionXY": [x, 2.0], "held": held]]
+    }
+    XCTAssertEqual(motion.record(tag(1), now: 1), 0)
+    XCTAssertEqual(motion.record(tag(3, held: true), now: 1.1), 0)
+    XCTAssertEqual(motion.record(tag(3), now: 1.2), 0)
+    XCTAssertGreaterThan(motion.record(tag(3.5), now: 1.3), 100)
+    XCTAssertEqual(motion.record([], now: 2), 0)
+  }
+
+  func testWhoopNeedsSustainedNetworkPressure() {
+    for congested in [false, true] {
+      var alert = BitrateAlert()
+      var warnings = 0
+      for i in 0..<90 {
+        let low = i >= 35 || i == 30
+        let sample = StreamSample(
+          time: Double(i) / 10, rtt: 35, fps: low ? 3 : 15, mbps: low ? 0.4 : 4, drops: 0)
+        if alert.update(sample, blocked: congested && low) {
+          XCTAssertGreaterThanOrEqual(i, 45)
+          warnings += 1
+        }
+      }
+      XCTAssertEqual(warnings, congested ? 1 : 0)
+    }
   }
 
   func testHeightFromParallax() throws {

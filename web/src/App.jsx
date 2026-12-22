@@ -447,6 +447,45 @@ function Mesh({ frame }) {
   );
 }
 
+function TagTrails({ frame, w, h }) {
+  const prior = useRef(null);
+  const [lines, setLines] = useState([]);
+  useEffect(() => {
+    const time = frame.uptime;
+    const last = prior.current;
+    if (!Number.isFinite(time) || time === last?.time) return;
+    const points = new Map();
+    const additions = [];
+    const continuous = last && time > last.time && time - last.time < 0.26;
+    for (const tag of frame.tags ?? []) {
+      if (tag.anchor || tag.held || tag.duplicate || !tag.focus) continue;
+      const x = tag.focus[0] * w;
+      const y = tag.focus[1] * h;
+      points.set(tag.id, [x, y]);
+      const old = continuous && last.points.get(tag.id);
+      if (!old || Math.hypot(x - old[0], y - old[1]) < 1.5) continue;
+      additions.push({
+        key: tag.id + "-" + time,
+        time,
+        d: "M" + old + "L" + x + "," + y,
+      });
+    }
+    prior.current = { time, points };
+    setLines((previous) =>
+      previous
+        .filter((line) => time >= line.time && time - line.time < 1)
+        .concat(additions),
+    );
+  }, [frame, w, h]);
+  return (
+    <g pointerEvents="none" stroke="#adfb87" strokeWidth="4" strokeLinecap="round">
+      {lines.map(({ key, d }) => (
+        <path key={key} d={d} className="tag-trail" />
+      ))}
+    </g>
+  );
+}
+
 function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
   const { feed } = report;
   const [target, setTarget] = useState(null);
@@ -536,6 +575,7 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
                   />
                 )}
                 <Mesh frame={frame} />
+                <TagTrails frame={frame} w={w} h={h} />
                 {frame.tags?.map(
                   ({ id, corners, anchor, duplicate, held }, i) => {
                     if (held && masked) return null;

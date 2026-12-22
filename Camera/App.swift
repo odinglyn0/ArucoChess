@@ -197,6 +197,37 @@ final class StreamReadout: ObservableObject {
   }
 }
 
+struct TagMotion {
+  private var previous = [Int: SIMD2<Double>]()
+  private var lastTime = -Double.infinity
+  private var shutterUntil = -Double.infinity
+  private var shutter = 0.0
+
+  mutating func record(_ tags: [[String: Any]], now: Double) -> Double {
+    var points = [Int: SIMD2<Double>]()
+    var fastest = 0.0
+    let dt = now - lastTime
+    for tag in tags {
+      guard let id = tag["id"] as? Int, tag["held"] as? Bool != true,
+        tag["duplicate"] as? Bool != true,
+        let xy = tag["motionXY"] as? [Double], xy.count == 2
+      else { continue }
+      let p = SIMD2(xy[0], xy[1])
+      points[id] = p
+      guard let last = previous[id], dt > 0, dt < 0.26 else { continue }
+      let distance = simd_distance(last, p)
+      if distance > 0.055 { fastest = max(fastest, distance / dt) }
+    }
+    if fastest > 1 {
+      shutter = min(320, max(120, fastest * 42))
+      shutterUntil = now + 0.5
+    }
+    lastTime = now
+    previous = points
+    return now < shutterUntil ? shutter : 0
+  }
+}
+
 private struct StreamFooter: View {
   @ObservedObject var readout: StreamReadout
   private let colours = [Color.white, Color.mint, Color.orange]
@@ -388,13 +419,91 @@ private final class CameraLighting {
     ]
   }
 
+  private var requested = ProcessInfo.processInfo.environment["ARUCO_TORCH_PULSE"] == "1"
+  private var baseline = [Double]()
+  private var started: Double?
+  private var pulseTime: Double?
+  private var response: String?
+
+  func samplePulse(_ frame: ARFrame, queue: DispatchQueue, report: @escaping (String) -> Void) {
+    guard requested || pulseTime != nil else { return }
+    let now = frame.timestamp
+    if started == nil { started = now }
+    guard now - (started ?? now) > 1.2 else { return }
+    let buffer = frame.capturedImage
+    guard CVPixelBufferIsPlanar(buffer),
+      CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess
+    else { return }
+    defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+    guard let plane = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return }
+    let row = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+    let w = CVPixelBufferGetWidthOfPlane(buffer, 0)
+    let h = CVPixelBufferGetHeightOfPlane(buffer, 0)
+    var sum = 0
+    var count = 0
+    let bytes = plane.assumingMemoryBound(to: UInt8.self)
+    for y in stride(from: h / 4, to: h * 3 / 4, by: 12) {
+      for x in stride(from: w / 4, to: w * 3 / 4, by: 12) {
+        sum += Int(bytes[row * y + x])
+        count += 1
+      }
+    }
+    let luma = Double(sum) / Double(max(count, 1))
+    if let pulseTime {
+      let before = baseline.reduce(0, +) / Double(baseline.count)
+      if response == nil && now > pulseTime && luma > before + max(9, before * 0.10) {
+        response = String(
+          format: "first brighter frame %.0f ms · luma %.0f → %.0f", (now - pulseTime) * 1000,
+          before, luma)
+      }
+      return
+    }
+    baseline.append(luma)
+    guard baseline.count >= 6 else { return }
+    if baseline.count > 6 { baseline.removeFirst() }
+    guard (baseline.max() ?? 0) - (baseline.min() ?? 0) < 6 else {
+      if now - (started ?? now) > 8 {
+        requested = false
+        report("torch pulse skipped · scene changing")
+      }
+      return
+    }
+    requested = false
+    guard let lamp, lamp.isTorchAvailable,
+      ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
+    else {
+      report("torch pulse skipped · torch unavailable or phone hot")
+      return
+    }
+    let level = min(70, power + 32)
+    let command = ProcessInfo.processInfo.systemUptime
+    do { try apply(["torch": level]) } catch {
+      report("torch pulse unavailable")
+      return
+    }
+    pulseTime = command
+    report("torch pulse · \(level)%")
+    queue.asyncAfter(deadline: .now() + 0.24) { [weak self] in
+      guard let self, self.pulseTime == command else { return }
+      self.pulseTime = nil
+      do { try self.apply(["torch": self.power]) } catch {
+        try? self.apply(["torch": 0])
+        self.power = 0
+      }
+      self.metered = ProcessInfo.processInfo.systemUptime
+      let result = self.response ?? "no clear brightness response"
+      report("torch pulse · " + result)
+    }
+  }
+
   private var metered = -Double.infinity
   private var power = 0
   private var weak = 0
   private var ev: Float = 0
 
   func adjust(_ observation: [String: Any], now: Double, acquired: Bool, moving: Bool) -> String? {
-    guard now - metered > 0.85, let level = observation["brightness"] as? Double else { return nil }
+    guard pulseTime == nil, now - metered > 0.85, let level = observation["brightness"] as? Double
+    else { return nil }
     metered = now
     let fit = observation["fit"] as? [String: Any]
     let edges = fit?["segments"] as? Int ?? 0
@@ -409,6 +518,8 @@ private final class CameraLighting {
       next = 0
     } else if glare > 0.10 || level > 160 {
       next = max(0, power - 8)
+    } else if moving && level < 125 && glare < 0.04 && power < 24 {
+      next = power + 6
     } else if level < 48 || (weak >= 2 && (level < 88 || (contrast < 23 && level < 112))) {
       next = min(50, power + 8)
     } else if !poor && level > 125 && contrast > 36 {
@@ -466,6 +577,9 @@ private final class CameraLighting {
   }
 
   func reset() {
+    pulseTime = nil
+    baseline.removeAll()
+    started = nil
     if torchSet { try? apply(["torch": 0]) }
     if let initialBias { try? apply(["bias": NSNumber(value: initialBias)]) }
     initialBias = nil
@@ -627,6 +741,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   @Published private(set) var corner: CornerScan?
   private var previousCorner: CornerScan?
   let readout = StreamReadout()
+  private var trail = TagMotion()
 
   private func publishCorner() {
     let next = board?.mode == "calibrate" && link != nil ? board?.scan : nil
@@ -695,6 +810,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   private var quality = 0.65
   private var measurement = BoardMeasure()
   private var network: StreamSample?
+  private var bitrateAlert = BitrateAlert()
   private var cost = 25.0
   private var summary = [String: Any]()
 
@@ -781,7 +897,10 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     if revoke { ResumeTicket.clear() }
     self.link = nil
     self.publishCorner()
-    DispatchQueue.main.async { self.readout.reset() }
+    self.trail = TagMotion()
+    DispatchQueue.main.async {
+      self.readout.reset()
+    }
     self.summary = [:]
     self.board?.resetTracking()
     self.previousPose = nil
@@ -810,15 +929,23 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     lastSampleTime = 0
     outbound.removeAll()
     network = nil
+    bitrateAlert = BitrateAlert()
     events.removeAll()
     link.onDrop = { [weak self] in
       guard let self, self.board?.library.settings.video == true else { return }
       try? self.audio.play(.chirp)
     }
     link.trace = { [weak self] in self?.trace($0) }
-    link.onSample = { [weak self] sample in
-      self?.network = sample
-      DispatchQueue.main.async { self?.readout.append(sample) }
+    link.onSample = { [weak self, weak link] sample in
+      guard let self, let link, self.link === link else { return }
+      self.network = sample
+      if self.board?.library.settings.video == true
+        && self.bitrateAlert.update(sample, blocked: link.videoBlocked)
+      {
+        self.log(String(format: "Realtime slowdown · %.2f Mbps delivered", sample.mbps))
+        try? self.audio.play(.whoop)
+      }
+      DispatchQueue.main.async { self.readout.append(sample) }
     }
     link.log = { [weak self] in self?.log($0) }
     link.authorised = { [weak self, weak link] in
@@ -845,10 +972,12 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
           try self?.board?.setVideo(true)
           self?.feed = mode
         }
+        self?.bitrateAlert = BitrateAlert()
         self?.log("feed · " + name)
         return
       }
       try self?.board?.command(command)
+      self?.trail = TagMotion()
       self?.feedback = ReadFeedback()
       self?.publishCorner()
       self?.focus.reset()
@@ -928,6 +1057,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       return
     }
     guard let board, let link, link.authenticated else { return }
+    lighting.samplePulse(frame, queue: queue) { [weak self] line in self?.log(line) }
     let config = board.library.settings
     guard frame.timestamp - lastFrame >= 1.0 / Double(config.fps) - 0.002 else { return }
     if config.video && lastSampleTime > 0 {
@@ -982,15 +1112,19 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     if let error = meta["calibrationError"] as? String { log(error) }
     meta["millimetres"] = measurement.update(frame, meta: meta, anchors: config.anchors)
     let tags = meta["tags"] as? [[String: Any]] ?? []
+    let shutter = trail.record(tags, now: frame.timestamp)
+    let retry = meta.removeValue(forKey: "retryTargets") as? [[NSNumber]] ?? []
+    let hints = meta.removeValue(forKey: "hints") as? [[NSNumber]] ?? []
     meta["optics"] = focus.update(
-      tags: tags, hints: meta.removeValue(forKey: "hints") as? [[NSNumber]] ?? [],
+      tags: tags, hints: retry + hints,
       now: frame.timestamp, hold: Double(config.holdMs ?? 450) / 1000, omega: omega,
-      focal: Double(frame.camera.intrinsics.columns.0.x), enabled: true)
+      focal: Double(frame.camera.intrinsics.columns.0.x), enabled: true, shutter: shutter)
     let detectionMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
     cost = cost * 0.88 + detectionMs * 0.12
     if let adjustment = lighting.adjust(
-      meta, now: frame.timestamp, acquired: tags.contains { $0["held"] as? Bool != true },
-      moving: moving)
+      meta, now: frame.timestamp,
+      acquired: retry.isEmpty && tags.contains { $0["held"] as? Bool != true },
+      moving: moving || shutter > 0)
     {
       log(adjustment)
     }
@@ -1009,6 +1143,12 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       try? audio.play(cue)
     }
     if let report = meta["recognition"] as? [String: Any] {
+      let recovered = report["recovered"] as? [Int] ?? []
+      let cleared = report["cleared"] as? [Int] ?? []
+      let matched = report["matched"] as? [Int] ?? []
+      if !recovered.isEmpty || !cleared.isEmpty || !matched.isEmpty {
+        trace("tag recovery · decoded \(recovered) · visual match \(matched) · cleared \(cleared)")
+      }
       trace(
         "top tags · \(report["count"] ?? 0) placed · \(report["learning"] ?? 0) need parallax · \(report["unknown"] ?? 0) unresolved"
       )
@@ -1139,6 +1279,7 @@ struct FocusPlanner {
   private var point: CGPoint?
   private var seen = -Double.infinity
   private var applied = -Double.infinity
+  private var retried = [Int: Double]()
   private var lastHint: CGPoint?
   private var retries = 0
 
@@ -1154,6 +1295,23 @@ struct FocusPlanner {
     let candidates = fresh.filter { $0["anchor"] as? Bool != true }
     let choices = candidates.isEmpty ? fresh : candidates
     let ids = Set(choices.compactMap { $0["id"] as? Int })
+    let missing = hints.filter { $0.count == 3 && !ids.contains($0[2].intValue) }
+    if now - applied >= 0.95,
+      let target = missing.min(by: {
+        (retried[$0[2].intValue] ?? -.infinity) < (retried[$1[2].intValue] ?? -.infinity)
+      }), let p = location(Array(target.prefix(2)))
+    {
+      let missingID = target[2].intValue
+      if now - (retried[missingID] ?? -.infinity) >= 1.6 {
+        point = p
+        targetID = missingID
+        previous = ids
+        applied = now
+        seen = now
+        retried[missingID] = now
+        return (p, "retry #\(missingID)")
+      }
+    }
     let recent = ids.subtracting(previous)
     let id = recent.min() ?? targetID.flatMap { ids.contains($0) ? $0 : nil } ?? ids.min()
     let hint = hints.compactMap(location).min { a, b in
@@ -1211,14 +1369,14 @@ private final class FocusDriver {
 
   func update(
     tags: [[String: Any]], hints: [[NSNumber]], now: Double, hold: Double,
-    omega: Double, focal: Double, enabled: Bool
+    omega: Double, focal: Double, enabled: Bool, shutter: Double
   ) -> [String: Any] {
     guard let camera = device else { return ["target": "system"] }
     let canAim = camera.isFocusPointOfInterestSupported && camera.isFocusModeSupported(.autoFocus)
     let action =
       enabled && canAim && !camera.isAdjustingFocus
       ? planner.next(tags: tags, hints: hints, now: now, hold: hold) : nil
-    let speed = enabled ? min(240.0, max(30.0, omega * focal / 1.5)) : 30.0
+    let speed = enabled ? max(shutter, min(240.0, max(30.0, omega * focal / 1.5))) : 30.0
     let meter = now - lastMeter > 0.4 && abs(log(speed / lastSpeed)) > 0.18
     if action != nil || meter {
       do {
