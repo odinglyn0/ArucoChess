@@ -7,7 +7,7 @@ import zipfile
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from reviewer import Votes, index, verdict
+from reviewer import Recovery, Votes, index, recover, verdict
 from snapshot import Photo
 
 
@@ -37,6 +37,18 @@ class ReviewTests(unittest.TestCase):
         self.scores[index("d5")]["bP"] = 0.4
         self.game["legal"] = []
         self.assertIsNone(verdict(self.game, self.scores))
+
+    def test_recovery_requires_three_fresh_observations(self):
+        self.game.update(ply=2, options=[], proposal=None)
+        self.game["squares"][index("d5")] = "bP"
+        choice = recover(self.game, self.scores, [], [], [])
+        self.assertEqual(choice, "e4d5")
+        votes = Recovery()
+        for seq in [100, 100, 300, 2400, 2600]:
+            self.assertIsNone(votes.update(self.game, choice, seq))
+        self.assertEqual(votes.update(self.game, choice, 2800)["move"], choice)
+        self.game.update(illegal="Wrong turn")
+        self.assertIsNone(recover(self.game, self.scores, [], [], []))
 
     def test_photo_reordering_and_integrity(self):
         photo = Photo("shot")

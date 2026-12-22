@@ -198,6 +198,8 @@ final class Board {
   private var stream = UUID().uuidString
   private var reviewUntil = -Double.infinity
   private var nextCrop = 0.0
+  private var sharedFrames = [Int]()
+  private var fastSearch = false
   private var serverMove: String?
   var reviewEnabled: Bool {
     library.settings.video && mode == "track" && ProcessInfo.processInfo.systemUptime < reviewUntil
@@ -255,7 +257,9 @@ final class Board {
   }
 
   func resetCapture() {
+    fastSearch = false
     reviewUntil = -.infinity
+    sharedFrames.removeAll()
     serverMove = nil
     stream = UUID().uuidString
     history = TagHistory()
@@ -277,6 +281,7 @@ final class Board {
   func setVideo(_ enabled: Bool) throws {
     guard library.settings.video != enabled else { return }
     var next = library
+    if !enabled { reviewUntil = -.infinity; sharedFrames.removeAll() }
     next.settings.video = enabled
     try db.write(next)
     library = next
@@ -308,6 +313,22 @@ final class Board {
         library.settings.video || !enabled
       else { throw BoardError.invalid }
       reviewUntil = enabled ? ProcessInfo.processInfo.systemUptime + 25 : -.infinity
+    case "reviewPosition":
+      guard reviewEnabled, cmd["revision"] as? String == game.revision,
+        let seq = cmd["seq"] as? Int, sharedFrames.contains(seq),
+        cmd["move"] is String || cmd["start"] as? Bool == true
+      else { throw BoardError.stale }
+      var next = game
+      let move = cmd["move"] as? String
+      try next.verifyBoard(move, at: ProcessInfo.processInfo.systemUptime, frame: Double(seq) / 1000)
+      if let move {
+        try save(next)
+        serverMove = move
+        stream = UUID().uuidString
+      } else {
+        game = next
+      }
+      sharedFrames.removeAll()
     case "reviewResult":
       guard reviewEnabled, cmd["revision"] as? String == game.revision,
         let id = cmd["proposal"] as? String else { throw BoardError.stale }
@@ -400,13 +421,12 @@ final class Board {
     let hold = Double(settings.holdMs ?? 450) / 1000
     var parameters = settings.detector.merging(motion) { _, new in new }
     parameters["time"] = now
+    parameters["fastSearch"] = fastSearch
     parameters["tracking"] = mode == "track"
     parameters["stream"] = stream
     if reviewEnabled && now >= nextCrop { parameters["reviewCrop"] = true }
     var result = detector.observe(buffer, settings: parameters)
-    if result["reviewCrop"] != nil {
-      nextCrop = now + (game.report["proposal"] != nil ? 0.28 : 0.85)
-    }
+    fastSearch = mode == "track" && settings.fps <= 10 && (result["seen"] as? Int ?? 0) >= 3
     if let proposal = result.removeValue(forKey: "alternativeFamily") as? Int,
       !scan.ids.contains(where: { $0 != nil })
     {
@@ -465,6 +485,12 @@ final class Board {
         game.unavailable(reason, at: now)
       } else if result["fit"] == nil {
         game.unavailable("Looking for board", at: now)
+      }
+      if result["reviewCrop"] != nil {
+        sharedFrames = Array(sharedFrames.suffix(7)) + [Int(now * 1000)]
+        nextCrop = now + (game.report["proposal"] != nil ? 0.28 : 0.85)
+      } else if game.report["proposal"] != nil {
+        nextCrop = min(nextCrop, now + 0.12)
       }
       var report = game.report
       report["reviewEnabled"] = reviewEnabled

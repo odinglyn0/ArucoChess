@@ -151,8 +151,14 @@ struct Game {
   private var reviewing = false
   private var needsReview = false
   private var reviewMessage = ""
+  private var occupancy = [Double]()
+  private var activity = [Int]()
+  private var verifiedStart = -Double.infinity
+  private var verifiedOccupancy = [Double]()
 
-  var resetDetected: Bool { starting && !moves.isEmpty && position.squares != Position().squares }
+  var resetDetected: Bool {
+    starting && !moves.isEmpty && position.squares.map(\.isEmpty) != Position().squares.map(\.isEmpty)
+  }
   private var illegal: String? { violationCount >= 4 && last - violationSince >= 0.55 ? violation : nil }
   private var key: String {
     let passing = legal.contains { $0.removed != nil } ? position.passing : nil
@@ -237,6 +243,7 @@ struct Game {
     startSince = nil
     startCount = 0
     starting = false
+    verifiedStart = -.infinity
     violation = nil
     violationCount = 0
   }
@@ -265,7 +272,7 @@ struct Game {
 
   var report: [String: Any] {
     let request = confirmed && reviewing && needsReview && reviewMessage.isEmpty
-    let options = confirmed && (pending.count > 1 || needsReview && reviewing)
+    let options = confirmed && (pending.count > 1 || needsReview && (reviewing || !reviewMessage.isEmpty))
     var result: [String: Any] = [
       "squares": position.squares, "turn": position.side, "ply": moves.count,
       "recent": Array(moves.suffix(8)), "legal": legal.map(\.notation), "revision": revision,
@@ -291,14 +298,34 @@ struct Game {
     return nil
   }
 
-  private mutating func checkStart(_ p: [Double], _ patterns: [Data], at now: Double) {
+  mutating func verifyBoard(_ move: String?, at now: Double, frame: Double) throws {
+    guard reviewing, pending.isEmpty, occupancy.count == 64,
+      frame <= now, now - frame < 1.8, now >= last && now - last < 0.6
+    else { throw BoardError.stale }
+    if let move {
+      guard outcome == nil, let change = legal.first(where: { $0.notation == move }),
+        change.removed == nil, change.rook == nil, change.promotion.isEmpty,
+        occupancy[change.from] < 0.4, occupancy[change.to] != 0.5,
+        occupancy[change.to] > 0.6 || activity[change.to] >= 18
+      else { throw BoardError.invalid }
+      try play(move)
+    } else {
+      guard occupancy.allSatisfy({ $0 != 0.5 }),
+        occupancy.indices.filter({ ($0 < 16 || $0 >= 48) == (occupancy[$0] > 0.5) }).count >= 54
+      else { throw BoardError.invalid }
+      verifiedStart = frame
+      verifiedOccupancy = occupancy
+    }
+  }
+
+  private mutating func checkStart(_ p: [Double], at now: Double, patterns: [Data]) {
     var home = 0
     var centre = 0
     var possible = true
     for i in p.indices {
       if p[i] == 0.5 { possible = false; break }
       let occupied = i < 16 || i >= 48
-      let texture = Self.contrast(patterns[i])
+      let texture = activity[i]
       if occupied {
         if p[i] > 0.7 || texture > 44 { home += 1 }
         else if position.squares[i].isEmpty { possible = false }
@@ -309,7 +336,9 @@ struct Game {
         { possible = false }
       }
     }
-    guard possible && home >= 30 && centre >= 29 else {
+    let verified = reviewing && verifiedOccupancy.count == 64 && now - verifiedStart < 3 && !p.contains(0.5)
+      && p.indices.allSatisfy({ abs(p[$0] - verifiedOccupancy[$0]) < 0.7 })
+    guard verified || possible && home >= 30 && centre >= 29 else {
       startSince = nil
       startCount = 0
       starting = false
@@ -317,7 +346,7 @@ struct Game {
     }
     if startSince == nil { startSince = now }
     startCount += 1
-    starting = startCount >= 5 && now - (startSince ?? now) >= (moves.isEmpty ? 0.6 : 2.5)
+    starting = verified || startCount >= 5 && now - (startSince ?? now) >= (moves.isEmpty ? 0.6 : 2.5)
   }
 
   private mutating func checkPlacement(_ changed: [Int], at now: Double) {
@@ -373,7 +402,9 @@ struct Game {
     }
     last = now
     reviewing = reviewer
-    checkStart(p, patterns, at: now)
+    occupancy = p
+    activity = patterns.map(Self.contrast)
+    checkStart(p, at: now, patterns: patterns)
     if outcome != nil || resetDetected { return nil }
 
     let board = position.squares
@@ -404,8 +435,11 @@ struct Game {
         references[i].tone = shades[i]
         references[i].pattern = patterns[i]
         references[i].readings += 1
-      } else if !patterns[i].isEmpty {
+      } else if !patterns[i].isEmpty && differences[i] < 0.065
+        && !pending.contains(where: { $0.squares.contains(i) }) {
         references[i].refresh(patterns[i], tone: shades[i], at: now)
+      } else {
+        references[i].steadyPattern = Data()
       }
     }
 
@@ -526,7 +560,8 @@ struct Game {
     votes += 1
     missed = false
     status = names.count > 1 ? "Choose move" : "Confirming " + names[0]
-    if confirmed && reviewing && needsReview {
+    if reviewing && (p[first.from] >= 0.2 || p[first.to] <= 0.8) { needsReview = true }
+    if confirmed && needsReview && (reviewing || !reviewMessage.isEmpty) {
       status = reviewMessage.isEmpty ? "Checking with vision server" : reviewMessage
       return nil
     }

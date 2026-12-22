@@ -31,6 +31,7 @@ final class Snapshot {
             var parameters = settings.detector
             parameters["intrinsics"] = metadata["intrinsics"]
             parameters["time"] = frame.timestamp
+            parameters["fastSearch"] = true
             var result = Detector().observe(buffer, settings: parameters)
             result.merge(metadata) { _, new in new }
             result["id"] = self.id

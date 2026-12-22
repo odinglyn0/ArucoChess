@@ -1108,7 +1108,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         self?.log("feed · " + name)
         return
       }
-      if command["type"] as? String == "reviewBoard" || command["type"] as? String == "reviewResult" {
+      if ["reviewBoard", "reviewResult", "reviewPosition"].contains(command["type"] as? String ?? "") {
         let active = self?.board?.reviewEnabled
         try self?.board?.command(command)
         if active != self?.board?.reviewEnabled {
@@ -1348,7 +1348,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     }
     let lines = Array(outbound.prefix(32))
     meta["trace"] = lines
-
     guard var packet = try? JSONSerialization.data(withJSONObject: meta) else {
       if config.video { link.dropVideo("invalid frame metadata") }
       return
@@ -1384,9 +1383,14 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     }
     if config.video && !hasVideo { link.dropVideo("JPEG failed or exceeded packet budget") }
     if hasVideo, board.reviewEnabled, let crop = crop as? String,
-      packet.count + crop.utf8.count + 32 < 175000
+      packet.count + crop.utf8.count < 175000, let split = packet.firstIndex(of: 10)
     {
-      packet.replaceSubrange(0..<1, with: Data(("{\"reviewCrop\":\"" + crop + "\",").utf8))
+      meta["reviewCrop"] = crop
+      if let header = try? JSONSerialization.data(withJSONObject: meta, options: [.withoutEscapingSlashes]),
+        packet.count - split + header.count < 175000
+      {
+        packet.replaceSubrange(0..<split, with: header)
+      }
     }
     link.frame(packet, video: hasVideo)
   }

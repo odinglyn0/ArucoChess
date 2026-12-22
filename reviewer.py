@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sys
 import time
 import zipfile
 
@@ -62,7 +63,8 @@ class Vision:
         self.device = device
         self.references = []
         self.labels = []
-        print("dinov2 vit-b/14", device, flush=True)
+        self.textures = []
+        print("dinov2 vit-b/14", device, flush=True, file=sys.stderr)
 
     def features(self, image):
         import numpy as np
@@ -70,14 +72,31 @@ class Vision:
         with torch.inference_mode():
             side = image.width // 8
             x = torch.from_numpy(np.array(image.convert("RGB"))).float() / 255
-            x = (x - torch.tensor([0.485, 0.456, 0.406])) / torch.tensor([0.229, 0.224, 0.225])
             x = x.view(8, side, 8, side, 3).permute(0, 2, 4, 1, 3).reshape(64, 3, side, side)
             x = torch.nn.functional.interpolate(x, size=112, mode="bicubic", align_corners=False)
-            x = x.to(self.device, dtype=next(self.model.parameters()).dtype)
+            core = x[:, :, 8:-8, 8:-8]
+            mean = core.mean(dim=(1, 2, 3), keepdim=True)
+            deviation = core.std(dim=(1, 2, 3), keepdim=True)
+            enhanced = ((x - mean) / (4 * deviation.clamp_min(0.035)) + 0.5).clamp(0, 1)
+            x = torch.cat((x, enhanced))
+            mu = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+            sigma = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+            x = ((x - mu) / sigma).to(self.device, dtype=next(self.model.parameters()).dtype)
             z = torch.cat([self.model(batch) for batch in x.split(16)])
-            return torch.nn.functional.normalize(z.float()).cpu()
+            raw, enhanced = torch.nn.functional.normalize(z.float()).cpu().chunk(2)
+            return torch.nn.functional.normalize(torch.cat((raw, enhanced), dim=1))
+
+    @staticmethod
+    def texture(image):
+        import numpy as np
+        side = image.width // 8
+        edge = side // 7
+        pixels = np.asarray(image.convert("L")).reshape(8, side, 8, side).transpose(0, 2, 1, 3)
+        core = pixels.reshape(64, side, side)[:, edge:-edge, edge:-edge]
+        return np.std(core, axis=(1, 2))
 
     def learn(self, image, labels):
+        self.textures.append(self.texture(image))
         self.references.append(self.features(image))
         self.labels.extend(labels)
 
@@ -134,11 +153,72 @@ class Votes:
             return answer
 
 
+START = ([f"b{p}" for p in "RNBQKBNR"] + ["bP"] * 8 + [""] * 32
+         + ["wP"] * 8 + [f"w{p}" for p in "RNBQKBNR"])
+
+
+def recover(game, scores, texture, baseline, labels):
+    if game.get("options") or game.get("proposal") or game.get("review"):
+        return
+    if all(best(row) == START[i] and row[START[i]] > 0.6 for i, row in enumerate(scores)):
+        if not game.get("start") and (not game["ply"] or game["squares"] != START):
+            return "start"
+        return
+    if game.get("outcome") or game.get("illegal"):
+        return
+    choices = []
+    for move in game["legal"]:
+        src, dst = index(move), index(move[2:])
+        piece = game["squares"][src]
+        victim = game["squares"][dst]
+        if len(move) != 4 or not agrees(scores[src], "", 0.09):
+            continue
+        if piece.endswith("K") and abs(src - dst) == 2:
+            continue
+        if piece.endswith("P") and move[0] != move[2] and not victim:
+            continue
+        row = scores[dst]
+        if agrees(row, piece, 0.05) and row[piece] > 0.64:
+            choices.append(move)
+        elif (not victim and not labels[dst] and labels[src] == piece
+              and not piece.endswith(("K", "P")) and best(row).startswith(piece[0])
+              and max(row.values()) >= 0.62 and max(row.values()) > row[""]
+              and texture[dst] > max(14, baseline[dst] * 1.8)
+              and texture[src] < baseline[src] * 0.5
+              and all(agrees(scores[index(other[2:])], "", 0.05)
+                      for other in game["legal"] if other[:2] == move[:2] and other != move
+                      and not game["squares"][index(other[2:])])):
+            choices.append(move)
+    if len(choices) == 1:
+        return choices[0]
+
+
+class Recovery:
+    def __init__(self):
+        self.last = 0
+        self.key = None
+        self.count = 0
+
+    def update(self, game, choice, seq):
+        if seq <= self.last:
+            return
+        key = (game["revision"], choice)
+        if self.key != key or seq - self.last > 2000:
+            self.count = 0
+        self.key, self.last = key, seq
+        self.count += 1
+        if choice and self.count >= (4 if choice == "start" else 3):
+            self.count = 0
+            answer = dict(type="reviewPosition", revision=game["revision"], seq=seq)
+            return dict(answer, start=True) if choice == "start" else dict(answer, move=choice)
+
+
 async def run(model, learn_current):
     from PIL import Image
 
     queue = asyncio.Queue(maxsize=1)
     votes = Votes()
+    recovery = Recovery()
     async with aiohttp.ClientSession(headers={"Origin": ORIGIN}) as client, client.ws_connect(
         ORIGIN + "/live", origin=ORIGIN
     ) as ws:
@@ -159,6 +239,8 @@ async def run(model, learn_current):
             async for message in ws:
                 if message.type == aiohttp.WSMsgType.TEXT:
                     state = message.json()
+                    if state.get("phase") == "retry":
+                        continue
                     if state.get("sid") != sid or state.get("phase") != "live":
                         return
                     report = state["report"]
@@ -201,6 +283,10 @@ async def run(model, learn_current):
                           game["status"], game.get("options"), "disagreement", differences, flush=True)
                     previous, printed = game["revision"], start
                 result = votes.update(game, scores, frame["seq"])
+                choice = recover(game, scores, model.texture(image), model.textures[-1], model.labels[-64:])
+                position = recovery.update(game, choice, frame["seq"])
+                if position and await send(position):
+                    print("position", choice, flush=True)
                 if result and await send(result):
                     print("review", result.get("move", "inconclusive"), flush=True)
 
@@ -225,7 +311,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     model = Vision(args.weights)
     if args.reference:
-        model.learn(*still(args.reference))
+        board, labels = still(args.reference)
+        model.learn(board, labels)
+        if not args.photo:
+            from PIL import Image
+            preview = io.BytesIO()
+            board.resize((400, 400)).save(preview, format="JPEG", quality=90)
+            model.learn(Image.open(io.BytesIO(preview.getvalue())), labels)
     if args.photo:
         if not args.reference:
             parser.error("--photo needs a known --reference")

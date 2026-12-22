@@ -268,4 +268,30 @@ final class MoveTrackingTests: XCTestCase {
     XCTAssertNil(camera.game.report["proposal"])
     XCTAssertThrowsError(try camera.game.review(id, move: "e4d5", at: camera.now))
   }
+
+  func testCaptureReferenceSurvivesDelayedReview() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[36] = 0.01
+    camera.shades[27] = 0.85
+    for i in [36, 27] { camera.patterns[i] = Data(repeating: 190, count: 36) }
+    for _ in 0..<18 { XCTAssertNil(camera.read(after: 0.2)) }
+    let id = try XCTUnwrap(camera.game.report["proposal"] as? String)
+    XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
+  }
+
+  func testIndependentReviewChecksVisibleEndpointsAndAge() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.prime()
+    XCTAssertThrowsError(try camera.game.verifyBoard("e4d5", at: camera.now, frame: camera.now))
+    camera.p[36] = 0.01
+    for _ in 0..<12 { _ = camera.read(after: 0.2) }
+    XCTAssertThrowsError(try camera.game.verifyBoard("e4d5", at: camera.now, frame: 0))
+    XCTAssertThrowsError(try camera.game.verifyBoard("e4e6", at: camera.now, frame: camera.now))
+    try camera.game.verifyBoard("e4d5", at: camera.now, frame: camera.now)
+    XCTAssertEqual(camera.game.moves.last, "e4d5")
+  }
 }
