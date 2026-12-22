@@ -552,7 +552,7 @@ struct BoardModel {
     }
     NSMutableDictionary *output = [@{@"tags": markers, @"grid": grid, @"fit": fit, @"seen": @(src.size())} mutableCopy];
     if ([settings[@"tracking"] boolValue]) {
-        bool anchored=mapped && (visible.size()>=3 || [fit[@"source"] isEqual:@"surface"]);
+        bool anchored=mapped && ![fit[@"source"] isEqual:@"optical flow"];
         _occupancy.update(gray,uv,_board.mesh.pixels,settings,output,anchored);
     }
     if (ids.empty() && votes[winner-4]) output[@"alternativeFamily"]=@(winner);

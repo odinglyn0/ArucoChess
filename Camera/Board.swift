@@ -193,6 +193,7 @@ final class Board {
   private(set) var library: Library
   private(set) var mode = "track"
   private var game: Game
+  private var stream = UUID().uuidString
   private(set) var scan = CornerScan()
   var onCorner: (Int, Int) -> Void = { _, _ in }
   private var history = TagHistory()
@@ -246,6 +247,7 @@ final class Board {
   }
 
   func resetCapture() {
+    stream = UUID().uuidString
     history = TagHistory()
     game.pause("Looking for board")
   }
@@ -302,6 +304,7 @@ final class Board {
         try next.play(name)
         try save(next)
       }
+      stream = UUID().uuidString
     default: throw BoardError.invalid
     }
   }
@@ -369,8 +372,7 @@ final class Board {
     var parameters = settings.detector.merging(motion) { _, new in new }
     parameters["time"] = now
     parameters["tracking"] = mode == "track"
-    parameters["revision"] = game.revision
-    parameters["interval"] = settings.fps < 8 ? 0.36 : 0.14
+    parameters["stream"] = stream
     var result = detector.observe(buffer, settings: parameters)
     if let proposal = result.removeValue(forKey: "alternativeFamily") as? Int,
       !scan.ids.contains(where: { $0 != nil })
@@ -395,20 +397,26 @@ final class Board {
       }
     }
     if mode == "track" {
-      let fit = result["fit"] as? [String: Any]
+      let samples = result.removeValue(forKey: "samples") as? [[String: Any]] ?? []
+      for sample in samples where sample["stream"] as? String == stream {
+        guard let probabilities = sample["occupied"] as? [Double],
+          let levels = sample["tone"] as? [Double], let time = sample["time"] as? Double
+        else { continue }
+        result["sampleAgeMs"] = Int((now - time) * 1000)
+        if let move = game.read(probabilities, shades: levels, at: time) {
+          do {
+            var next = game
+            try next.play(move)
+            try save(next)
+            result["played"] = move
+          } catch { game.pause("Could not save move") }
+        }
+      }
       if let reason = result["paused"] as? String {
-        game.pause(reason)
-      } else if let sample = result.removeValue(forKey: "sample") as? [String: Any],
-        let probabilities = sample["occupied"] as? [Double], let levels = sample["tone"] as? [Double],
-        let time = sample["time"] as? Double,
-        let move = game.read(probabilities, shades: levels, at: time) {
-        do {
-          var next = game
-          try next.play(move)
-          try save(next)
-          result["played"] = move
-        } catch { game.pause("Could not save move") }
-      } else if fit == nil { game.pause("Looking for board") }
+        game.unavailable(reason, at: now)
+      } else if result["fit"] == nil {
+        game.unavailable("Looking for board", at: now)
+      }
       result["recognition"] = game.report
     }
     if hold > 0 { history.smooth(&result, at: now, hold: hold) }

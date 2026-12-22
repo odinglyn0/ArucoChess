@@ -1,13 +1,22 @@
 #pragma once
 
 struct Occupancy {
+    struct Frame {
+        Mat image;
+        double time=0;
+        NSString *stream=nil;
+        uint64_t visible=0;
+    };
+
     struct Worker {
         std::mutex guard;
         bool busy=false;
-        NSDictionary *result=nil;
+        Frame waiting;
+        NSMutableArray *results=[NSMutableArray array];
         MLModel *model=nil;
 
-        NSDictionary *predict(const Mat &image, double now, NSString *revision) {
+        NSDictionary *predict(const Frame &frame) {
+            const Mat &image=frame.image;
             if (!model) {
                 NSURL *url=[NSBundle.mainBundle URLForResource:@"Occupancy" withExtension:@"mlmodelc"];
                 if (!url) return nil;
@@ -46,41 +55,70 @@ struct Occupancy {
                     for (int i=0;i<8;++i) {
                         double difference=[logits[@[@(i),@0]] doubleValue]-[logits[@[@(i),@1]] doubleValue];
                         if (!std::isfinite(difference)) return nil;
-                        [occupied addObject:@(1/(1+exp(difference)))];
+                        bool visible=frame.visible & (uint64_t(1) << (row*8+i));
+                        [occupied addObject:@(visible ? 1/(1+exp(difference)) : 0.5)];
                     }
                 }
             }
-            return @{@"time":@(now),@"revision":revision,@"occupied":occupied,@"tone":tones};
+            return @{@"time":@(frame.time),@"stream":frame.stream,@"occupied":occupied,@"tone":tones};
+        }
+
+        void run() {
+            while (true) {
+                @autoreleasepool {
+                    Frame frame;
+                    {
+                        std::lock_guard<std::mutex> lock(guard);
+                        if (waiting.image.empty()) {
+                            busy=false;
+                            return;
+                        }
+                        frame=std::move(waiting);
+                    }
+                    NSDictionary *sample=nil;
+                    try { sample=predict(frame); } catch (const cv::Exception &) {}
+                    std::lock_guard<std::mutex> lock(guard);
+                    [results addObject:sample ?: @{@"time":@(frame.time),@"stream":frame.stream}];
+                }
+            }
         }
     };
 
     std::shared_ptr<Worker> worker=std::make_shared<Worker>();
-    double next=0, after=-1;
 
     void update(const Mat &gray, const Mat &uv, const Points &grid, NSDictionary *settings,
                 NSMutableDictionary *output, bool anchored) {
         double now=[settings[@"time"] doubleValue];
-        NSString *revision=settings[@"revision"];
-        bool full=anchored && grid.size()==81 && std::all_of(grid.begin(),grid.end(),[&](Point2f p) {
-            return p.x>=0 && p.y>=0 && p.x<gray.cols && p.y<gray.rows;
-        });
-        if (!full || [settings[@"moving"] boolValue]) {
-            output[@"paused"]=full ? @"Hold steady" : @"Show the full board";
-            after=now;
-            return;
-        }
+        NSString *stream=settings[@"stream"];
         auto state=worker;
-        std::lock_guard<std::mutex> lock(state->guard);
-        if (state->result) {
-            double time=[state->result[@"time"] doubleValue];
-            if (time>after && now-time<0.8 && [revision isEqual:state->result[@"revision"]]) {
-                if (state->result[@"occupied"]) output[@"sample"]=state->result;
+        {
+            std::lock_guard<std::mutex> lock(state->guard);
+            NSMutableArray *samples=[NSMutableArray array];
+            for (NSDictionary *sample in state->results) {
+                double age=now-[sample[@"time"] doubleValue];
+                if (age<0 || age>=0.8 || ![stream isEqual:sample[@"stream"]]) continue;
+                if (sample[@"occupied"]) [samples addObject:sample];
                 else output[@"paused"]=@"Occupancy model unavailable";
             }
-            state->result=nil;
+            [state->results removeAllObjects];
+            if (samples.count) output[@"samples"]=samples;
         }
-        if (state->busy || now<next) return;
-        next=now+[settings[@"interval"] doubleValue];
+        if (!anchored || grid.size()!=81 || [settings[@"moving"] boolValue]) {
+            output[@"paused"]=anchored ? @"Hold steady" : @"Looking for board";
+            return;
+        }
+        uint64_t visible=0;
+        Rect2f bounds(0,0,gray.cols,gray.rows);
+        for (int i=0;i<64;++i) {
+            int k=i+i/8;
+            if (bounds.contains(grid[k]) && bounds.contains(grid[k+1]) &&
+                bounds.contains(grid[k+9]) && bounds.contains(grid[k+10]))
+                visible |= uint64_t(1) << i;
+        }
+        if (!visible) {
+            output[@"paused"]=@"Show the board";
+            return;
+        }
         Points corners={grid[0],grid[8],grid[80],grid[72]};
         Points dst={{50,50},{450,50},{450,450},{50,450}};
         Mat warp=getPerspectiveTransform(corners,dst);
@@ -95,15 +133,12 @@ struct Occupancy {
                             INTER_LINEAR,BORDER_CONSTANT,cv::Scalar(128,128));
             cvtColorTwoPlane(y,colour,rgb,COLOR_YUV2RGB_NV12);
         }
+        std::lock_guard<std::mutex> lock(state->guard);
+        state->waiting=Frame{std::move(rgb),now,stream,visible};
+        if (state->busy) return;
         state->busy=true;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-            @autoreleasepool {
-                NSDictionary *sample=nil;
-                try { sample=state->predict(rgb,now,revision); } catch (const cv::Exception &) {}
-                std::lock_guard<std::mutex> done(state->guard);
-                state->result=sample ?: @{@"time":@(now),@"revision":revision};
-                state->busy=false;
-            }
+            state->run();
         });
     }
 };

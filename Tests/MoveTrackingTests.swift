@@ -1,0 +1,134 @@
+import XCTest
+
+@testable import ArucoChess
+
+final class MoveTrackingTests: XCTestCase {
+  private struct Camera {
+    var game: Game
+    var p: [Double]
+    var shades = Array(repeating: 0.5, count: 64)
+    var now = 0.0
+
+    init(_ moves: [String] = []) throws {
+      game = try Game(moves: moves)
+      p = game.position.squares.map { $0.isEmpty ? 0.01 : 0.99 }
+    }
+
+    mutating func read(after delay: Double = 0.08) -> String? {
+      now += delay
+      return game.read(p, shades: shades, at: now)
+    }
+
+    mutating func prime() {
+      XCTAssertNil(read())
+      XCTAssertNil(read())
+    }
+
+    mutating func confirm(_ move: String) throws {
+      XCTAssertNil(read())
+      XCTAssertNil(read())
+      let detected = try XCTUnwrap(read())
+      XCTAssertEqual(detected, move)
+      try game.play(detected)
+    }
+  }
+
+  func testLocalEvidenceDuringOcclusionAndImmediateReply() throws {
+    var camera = try Camera()
+    for i in 0..<24 where i != 12 { camera.p[i] = 0.5 }
+    camera.prime()
+    camera.p[52] = 0.01
+    camera.p[36] = 0.99
+    for i in 0..<8 { camera.p[i] = 0.01 }
+    for i in 24..<28 { camera.shades[i] = 0.9 }
+    XCTAssertNil(camera.read())
+    for i in 24..<28 { camera.shades[i] = 0.1 }
+    XCTAssertNil(camera.read())
+    camera.p[12] = 0.01
+    camera.p[28] = 0.99
+    XCTAssertEqual(camera.read(), "e2e4")
+    try camera.game.play("e2e4")
+    try camera.confirm("e7e5")
+    XCTAssertEqual(camera.game.moves, ["e2e4", "e7e5"])
+  }
+
+  func testOneUncertainSampleAndBriefLossOfLock() throws {
+    var camera = try Camera()
+    camera.prime()
+    camera.p[52] = 0.01
+    camera.p[36] = 0.99
+    XCTAssertNil(camera.read())
+    camera.game.unavailable("Hold steady", at: camera.now + 0.02)
+    camera.p[36] = 0.5
+    XCTAssertNil(camera.read())
+    camera.p[36] = 0.99
+    XCTAssertNil(camera.read())
+    XCTAssertEqual(camera.read(), "e2e4")
+  }
+
+  func testContradictionAndLongGapInvalidateVotes() throws {
+    var camera = try Camera()
+    camera.prime()
+    camera.p[52] = 0.01
+    camera.p[36] = 0.99
+    camera.prime()
+    camera.p[36] = 0.01
+    XCTAssertNil(camera.read())
+    camera.p[36] = 0.99
+    camera.prime()
+    XCTAssertNil(camera.read(after: 1.1))
+    XCTAssertNil(camera.read(after: 0))
+    XCTAssertNil(camera.read())
+    XCTAssertEqual(camera.read(), "e2e4")
+  }
+
+  func testNoGuessFromLiftUnseenTargetOrCompetingMoves() throws {
+    var camera = try Camera()
+    camera.p[36] = 0.5
+    camera.prime()
+    camera.p[52] = 0.01
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.p[36] = 0.99
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.p[36] = 0.01
+    camera.prime()
+    camera.p[36] = 0.99
+    camera.p[51] = 0.01
+    camera.p[35] = 0.99
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.p[51] = 0.99
+    camera.p[35] = 0.01
+    try camera.confirm("e2e4")
+  }
+
+  func testCastlingRequiresBothPieces() throws {
+    var camera = try Camera(["e2e4", "e7e5", "g1f3", "g8f6", "f1e2", "f8e7"])
+    camera.prime()
+    camera.p[60] = 0.01
+    camera.p[62] = 0.99
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.p[63] = 0.01
+    camera.p[61] = 0.99
+    try camera.confirm("e1g1")
+  }
+
+  func testEnPassantRequiresRemoval() throws {
+    var camera = try Camera(["e2e4", "a7a5", "e4e5", "f7f5"])
+    camera.prime()
+    camera.p[28] = 0.01
+    camera.p[21] = 0.99
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.p[29] = 0.01
+    try camera.confirm("e5f6")
+  }
+
+  func testCaptureNeedsLocalToneChangeBeyondExposureShift() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.prime()
+    camera.p[36] = 0.01
+    camera.shades = Array(repeating: 0.7, count: 64)
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.shades[27] = 0.95
+    try camera.confirm("e4d5")
+  }
+}

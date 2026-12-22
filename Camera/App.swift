@@ -1178,7 +1178,11 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         log("confirmed " + move)
         try? audio.play(.beep)
       }
-      trace("occupancy → legal moves · ply \(report["ply"] ?? 0) · \(report["status"] ?? "?")")
+      if let age = meta["sampleAgeMs"] as? Int {
+        trace("occupancy · \(age) ms old · ply \(report["ply"] ?? 0) · \(report["status"] ?? "?")")
+      } else if let reason = meta["paused"] as? String {
+        trace("occupancy · " + reason)
+      }
     }
     let camera = frame.camera
     meta["pose"] = [pose.columns.0, pose.columns.1, pose.columns.2, pose.columns.3].flatMap {
