@@ -435,6 +435,49 @@ struct Game {
     return Int(levels[32]) - Int(levels[3])
   }
 
+  struct CaptureReview {
+    let revision: String
+    let move: Move
+    var time: Double
+    var next: Game
+  }
+
+  func recapture(
+    _ review: inout CaptureReview?, shades: [Double], patterns: [Data], obscured: [Int]
+  ) -> Game? {
+    guard reviewing, !contradicted, !starting, outcome == nil, appearance.count == 64,
+      occupancy.count == 64, last.isFinite
+    else {
+      review = nil
+      return nil
+    }
+    if confirmed, pending.count == 1, let move = pending.first, !position.squares[move.to].isEmpty,
+      occupancy[move.from] < 0.12, appearance[move.from] >= 8, appearance[move.to] >= 15 {
+      if review?.revision != revision || review?.move.notation != move.notation {
+        var next = self
+        guard (try? next.play(move.notation)) != nil else { return nil }
+        review = CaptureReview(revision: revision, move: move, time: last, next: next)
+      }
+      review?.time = last
+      return nil
+    }
+    guard var line = review, line.revision == revision, last >= line.time, last - line.time < 8,
+      occupancy[line.move.from] == 0.5 || appearance[line.move.from] >= 6
+    else {
+      review = nil
+      return nil
+    }
+    let reply = line.next.read(occupancy, shades: shades, at: last, patterns: patterns, obscured: obscured)
+    review = line
+    guard let reply, let move = line.next.legal.first(where: { $0.notation == reply }),
+      move.to == line.move.to, occupancy[line.move.from] < 0.12, occupancy[move.from] < 0.12,
+      occupancy[move.to] > 0.88, appearance[move.to] >= 8, illegal == nil,
+      (try? line.next.play(reply)) != nil
+    else { return nil }
+    review = nil
+    return line.next
+  }
+
   mutating func read(
     _ p: [Double], shades: [Double], at now: Double,
     patterns: [Data] = Array(repeating: Data(), count: 64), reviewer: Bool = false,

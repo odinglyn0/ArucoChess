@@ -293,6 +293,50 @@ final class MoveTrackingTests: XCTestCase {
     XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
   }
 
+  func testPendingCaptureAndRecaptureAreSavedTogether() throws {
+    for scenario in ["reply", "expired", "returned", "unchanged", "hidden"] {
+      var camera = try Camera(["e2e4", "d7d5"])
+      camera.reviewer = true
+      camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+      camera.prime()
+      var review: Game.CaptureReview?
+      func observe() -> Game? {
+        XCTAssertNil(camera.read())
+        return camera.game.recapture(&review, shades: camera.shades, patterns: camera.patterns, obscured: [])
+      }
+      camera.p[36] = 0.02
+      camera.patterns[36] = Data(repeating: 50, count: 36)
+      camera.patterns[27] = Data(repeating: 156, count: 36)
+      camera.shades[27] = 0.75
+      for _ in 0..<4 { XCTAssertNil(observe()) }
+      XCTAssertEqual(review?.move.notation, "e4d5")
+      if scenario == "expired" { camera.now += 9 }
+      if scenario == "returned" {
+        camera.patterns[36] = Data(repeating: 100, count: 36)
+        camera.p[36] = 0.99
+        XCTAssertNil(observe())
+        XCTAssertNil(review)
+        camera.patterns[36] = Data(repeating: 50, count: 36)
+        camera.p[36] = 0.02
+      }
+      camera.p[3] = 0.02
+      camera.patterns[3] = Data(repeating: 170, count: 36)
+      camera.patterns[27] = Data(repeating: scenario == "unchanged" ? 100 : 70, count: 36)
+      camera.shades[27] = 0.4
+      if scenario == "hidden" { camera.p[27] = 0.5 }
+      XCTAssertNil(observe())
+      XCTAssertNil(observe())
+      let result = observe()
+      XCTAssertEqual(camera.game.moves, ["e2e4", "d7d5"])
+      if scenario == "reply" {
+        XCTAssertEqual(result?.moves, ["e2e4", "d7d5", "e4d5", "d8d5"])
+        XCTAssertNil(review)
+      } else {
+        XCTAssertNil(result, scenario)
+      }
+    }
+  }
+
   func testReviewRequiresCurrentCandidateAndFreshEvidence() throws {
     var camera = try Camera(["e2e4", "d7d5"])
     camera.reviewer = true

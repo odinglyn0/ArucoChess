@@ -210,6 +210,7 @@ final class Board {
   }
   private var fastSearch = false
   private var serverMove: String?
+  private var captureReview: Game.CaptureReview?
   var reviewEnabled: Bool {
     mode == "track" && ProcessInfo.processInfo.systemUptime < reviewUntil
   }
@@ -275,6 +276,7 @@ final class Board {
     reviewUntil = -.infinity
     sharedFrames.removeAll()
     serverMove = nil
+    captureReview = nil
     stream = UUID().uuidString
     history = TagHistory()
     game.pause("Looking for board")
@@ -291,6 +293,7 @@ final class Board {
     library = copy
     alternatives.removeAll()
     sharedFrames.removeAll()
+    captureReview = nil
     game = next
   }
 
@@ -371,6 +374,8 @@ final class Board {
         try save(next)
         serverMove = name
         stream = UUID().uuidString
+      } else if cmd["conflict"] as? Bool == true {
+        captureReview = nil
       }
     case "undo", "newGame", "move":
       guard mode == "track", cmd["revision"] as? String == game.revision else {
@@ -500,9 +505,10 @@ final class Board {
         result["sampleAgeMs"] = Int((now - time) * 1000)
         result["evidence"] = probabilities.map { Int(($0 * 100).rounded()) }
         if sample["transitional"] as? Bool == true { continue }
+        let obscured = sample["obscured"] as? [Int] ?? []
         let move = game.read(
           probabilities, shades: levels, at: time, patterns: tiles, reviewer: reviewEnabled,
-          obscured: sample["obscured"] as? [Int] ?? [])
+          obscured: obscured)
         result["appearance"] = game.appearance
         result["texture"] = tiles.map(Game.contrast)
         if game.resetDetected {
@@ -520,6 +526,14 @@ final class Board {
             alternatives = choices
             correctionUntil = now + 8
             result["played"] = move
+          } catch { game.pause("Could not save move") }
+        } else if let next = game.recapture(
+          &captureReview, shades: levels, patterns: tiles, obscured: obscured
+        ) {
+          do {
+            try save(next)
+            stream = UUID().uuidString
+            result["played"] = next.moves.suffix(2).joined(separator: " ")
           } catch { game.pause("Could not save move") }
         }
       }
