@@ -199,10 +199,19 @@ final class Board {
   private var reviewUntil = -Double.infinity
   private var nextCrop = 0.0
   private var sharedFrames = [Int]()
+  private var alternatives = [String]()
+  private var correctionUntil = -Double.infinity
+  private var lastAudit = -Double.infinity
+  private var reacquiring = false
+  private var burstUntil = 0.0
+  private var previousChanges = Set<Int>()
+  var expectingReview: Bool {
+    reviewEnabled && ProcessInfo.processInfo.systemUptime < burstUntil
+  }
   private var fastSearch = false
   private var serverMove: String?
   var reviewEnabled: Bool {
-    library.settings.video && mode == "track" && ProcessInfo.processInfo.systemUptime < reviewUntil
+    mode == "track" && ProcessInfo.processInfo.systemUptime < reviewUntil
   }
   private(set) var scan = CornerScan()
   var onCorner: (Int, Int) -> Void = { _, _ in }
@@ -258,6 +267,11 @@ final class Board {
 
   func resetCapture() {
     fastSearch = false
+    alternatives.removeAll()
+    reacquiring = true
+    lastAudit = -.infinity
+    nextCrop = 0
+    previousChanges.removeAll()
     reviewUntil = -.infinity
     sharedFrames.removeAll()
     serverMove = nil
@@ -275,13 +289,14 @@ final class Board {
     copy.moves = next.moves
     try db.write(copy)
     library = copy
+    alternatives.removeAll()
+    sharedFrames.removeAll()
     game = next
   }
 
   func setVideo(_ enabled: Bool) throws {
     guard library.settings.video != enabled else { return }
     var next = library
-    if !enabled { reviewUntil = -.infinity; sharedFrames.removeAll() }
     next.settings.video = enabled
     try db.write(next)
     library = next
@@ -309,18 +324,32 @@ final class Board {
       try capture(step: step, id: id, now: ProcessInfo.processInfo.systemUptime)
       return
     case "reviewBoard":
-      guard mode == "track", let enabled = cmd["enabled"] as? Bool,
-        library.settings.video || !enabled
+      guard mode == "track", let enabled = cmd["enabled"] as? Bool
       else { throw BoardError.invalid }
+      if !enabled || !reviewEnabled {
+        sharedFrames.removeAll()
+        nextCrop = 0
+      }
+      if let seq = cmd["audit"] as? Int, sharedFrames.contains(seq) {
+        lastAudit = Double(seq) / 1000
+      }
       reviewUntil = enabled ? ProcessInfo.processInfo.systemUptime + 25 : -.infinity
     case "reviewPosition":
       guard reviewEnabled, cmd["revision"] as? String == game.revision,
         let seq = cmd["seq"] as? Int, sharedFrames.contains(seq),
+        let frames = cmd["frames"] as? [Int], frames.last == seq,
+        Set(frames).count >= 3, frames.allSatisfy(sharedFrames.contains),
         cmd["move"] is String || cmd["start"] as? Bool == true
       else { throw BoardError.stale }
       var next = game
       let move = cmd["move"] as? String
-      try next.verifyBoard(move, at: ProcessInfo.processInfo.systemUptime, frame: Double(seq) / 1000)
+      let now = ProcessInfo.processInfo.systemUptime
+      if let move, cmd["replace"] as? Bool == true {
+        guard now < correctionUntil, alternatives.contains(move) else { throw BoardError.stale }
+        next = try game.replacingLast(move, at: now, frame: Double(seq) / 1000)
+      } else {
+        try next.verifyBoard(move, at: now, frame: Double(seq) / 1000)
+      }
       if let move {
         try save(next)
         serverMove = move
@@ -331,6 +360,8 @@ final class Board {
       sharedFrames.removeAll()
     case "reviewResult":
       guard reviewEnabled, cmd["revision"] as? String == game.revision,
+        let seq = cmd["seq"] as? Int, sharedFrames.contains(seq),
+        ProcessInfo.processInfo.systemUptime - Double(seq) / 1000 < 1.8,
         let id = cmd["proposal"] as? String else { throw BoardError.stale }
       if let name = try game.review(id, move: cmd["move"] as? String, at: ProcessInfo.processInfo.systemUptime) {
         var next = game
@@ -474,9 +505,12 @@ final class Board {
           } catch { game.pause("Could not save new game") }
         } else if let move {
           do {
+            let choices = reviewEnabled ? game.alternatives(to: move) : []
             var next = game
             try next.play(move)
             try save(next)
+            alternatives = choices
+            correctionUntil = now + 8
             result["played"] = move
           } catch { game.pause("Could not save move") }
         }
@@ -486,14 +520,40 @@ final class Board {
       } else if result["fit"] == nil {
         game.unavailable("Looking for board", at: now)
       }
-      if result["reviewCrop"] != nil {
-        sharedFrames = Array(sharedFrames.suffix(7)) + [Int(now * 1000)]
-        nextCrop = now + (game.report["proposal"] != nil ? 0.28 : 0.85)
-      } else if game.report["proposal"] != nil {
-        nextCrop = min(nextCrop, now + 0.12)
-      }
       var report = game.report
+      let fit = result["fit"] as? [String: Any]
+      let usable = result["paused"] == nil && (result["seen"] as? Int ?? 0) >= 3
+        && (fit?["segments"] as? Int ?? 0) >= 55 && (fit?["cells"] as? Int ?? 0) >= 6
+      if !usable {
+        reacquiring = true
+        nextCrop = 0
+        sharedFrames.removeAll()
+        result.removeValue(forKey: "reviewCrop")
+      } else {
+        let changes = Set(game.appearance.indices.filter { game.appearance[$0] >= 10 })
+        if reacquiring || result["played"] != nil || !changes.isSubset(of: previousChanges) {
+          burstUntil = now + 1.6
+        }
+        previousChanges = changes
+        let urgent = report["proposal"] != nil || report["illegal"] != nil || game.uncertain
+        let waiting = report["proposal"] != nil && report["review"] == nil
+        let interval = waiting || now < burstUntil ? 0.15 : urgent ? 0.45 : 1.0
+        if result["reviewCrop"] != nil {
+          result["reviewReason"] = reacquiring ? "reacquired" : urgent ? "uncertain" : "periodic"
+          sharedFrames = Array(sharedFrames.suffix(15)) + [Int(now * 1000)]
+          nextCrop = now + interval
+          reacquiring = false
+        } else if urgent || now < burstUntil {
+          nextCrop = min(nextCrop, now + 0.09)
+        }
+      }
       report["reviewEnabled"] = reviewEnabled
+      if reviewEnabled && now < correctionUntil && !alternatives.isEmpty {
+        report["alternatives"] = alternatives
+      }
+      if reviewEnabled && now >= lastAudit && now - lastAudit < 25 {
+        report["auditAgeMs"] = Int((now - lastAudit) * 1000)
+      }
       if let previous = library.previousOutcome, game.moves.isEmpty {
         report["previous"] = previous
       }

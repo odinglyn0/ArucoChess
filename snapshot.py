@@ -73,7 +73,7 @@ async def capture(project, anon, sid):
             async for message in live:
                 if message.type == aiohttp.WSMsgType.TEXT:
                     status = message.json()
-                    if status.get("sid") != sid or status.get("report", {}).get("feed") == "blank":
+                    if status.get("phase") != "retry" and status.get("sid") != sid:
                         raise ValueError("Camera session ended")
                 elif message.type == aiohttp.WSMsgType.BINARY and not photo.key:
                     header = json.loads(message.data.split(b"\n", 1)[0]).get("still", {})

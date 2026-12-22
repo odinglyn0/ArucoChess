@@ -31,7 +31,7 @@ class ReviewTests(unittest.TestCase):
         self.assertIsNone(verdict(self.game, self.scores))
         self.scores[index("d5")]["bP"] = 0.99
         votes = Votes()
-        for seq in range(4):
+        for seq in range(6):
             answer = votes.update(self.game, self.scores, seq)
         self.assertNotIn("move", answer)
         self.scores[index("d5")]["bP"] = 0.4
@@ -49,6 +49,25 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(votes.update(self.game, choice, 2800)["move"], choice)
         self.game.update(illegal="Wrong turn")
         self.assertIsNone(recover(self.game, self.scores, [], [], []))
+
+    def test_review_can_start_early_but_must_wait_for_confirmation(self):
+        votes = Votes()
+        self.game["reviewReady"] = False
+        for seq in [100, 270]:
+            self.assertIsNone(votes.update(self.game, self.scores, seq))
+        self.game["reviewReady"] = True
+        self.assertEqual(votes.update(self.game, self.scores, 440)["move"], "e4d5")
+
+    def test_dark_knight_requires_changed_texture_and_unique_destination(self):
+        self.game.update(ply=1, options=[], proposal=None, legal=["g8f6", "g8h6"])
+        self.game["squares"][index("g8")] = "bN"
+        self.scores[index("f6")] = {"bP": 0.646, "bN": 0.59, "": 0.625, "wP": 0.44}
+        texture, baseline, labels = [7] * 64, [7] * 64, [""] * 64
+        self.assertIsNone(recover(self.game, self.scores, texture, baseline, labels))
+        texture[index("f6")] = 16
+        self.assertEqual(recover(self.game, self.scores, texture, baseline, labels), "g8f6")
+        self.scores[index("h6")] = self.scores[index("f6")]
+        self.assertIsNone(recover(self.game, self.scores, texture, baseline, labels))
 
     def test_photo_reordering_and_integrity(self):
         photo = Photo("shot")

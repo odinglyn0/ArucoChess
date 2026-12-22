@@ -827,7 +827,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   private let focus = FocusDriver()
   private var previousPose: simd_float4x4?
   private var previousK: simd_float3x3?
-  private var feed = FeedMode.redacted
+  private var feed = FeedMode.colour
   private let queue = DispatchQueue(label: "chess.frames", qos: .userInitiated)
   private let slot = DispatchSemaphore(value: 1)
   private let context = CIContext(options: [.cacheIntermediates: false])
@@ -895,7 +895,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
 
   private func capture(_ command: [String: Any]) throws {
     guard let id = command["id"] as? String, UUID(uuidString: id) != nil,
-      let link, link.joined, let board, board.library.settings.video,
+      let link, link.joined, let board,
       command["fullFrame"] as? Bool == true, still == nil
     else { throw BoardError.invalid }
     let shot = Snapshot(id)
@@ -904,9 +904,9 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     session.captureHighResolutionFrame { [weak self, weak shot] frame, _ in
       guard let self, let shot else { return }
       let reading = self.motion.deviceMotion
-      self.queue.async {
-        guard self.still === shot else { return }
-        guard let frame, board.library.settings.video else {
+      self.queue.async { [weak self, weak shot] in
+        guard let self, let shot, self.still === shot else { return }
+        guard let frame else {
           self.log("High-resolution capture failed")
           self.stopSnapshot()
           return
@@ -1018,7 +1018,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     self.scanning = scan
     self.focus.reset()
     self.lighting.reset()
-    self.feed = .redacted
+    self.feed = .colour
     self.motion.stopDeviceMotionUpdates()
     self.audio.stop()
     self.link?.end(revoke: revoke)
@@ -1096,9 +1096,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       if command["type"] as? String == "feed" {
         guard let name = command["feed"] as? String else { throw BoardError.invalid }
         if name == "blank" {
-          self?.stopSnapshot()
           try self?.board?.setVideo(false)
-          self?.feed = .redacted
         } else {
           guard let mode = FeedMode(rawValue: name) else { throw BoardError.invalid }
           try self?.board?.setVideo(true)
@@ -1123,6 +1121,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       self?.log("applied \(command["type"] as? String ?? "command")")
     }
     link.report = { [weak self] in self?.report() ?? [:] }
+    link.expectingReview = { [weak self] in self?.board?.expectingReview == true }
     log("ARKit → detector · camera pose, luma and IMU active")
     try? self.board?.command([
       "type": "mode", "mode": ticket?.mode ?? "track",
@@ -1382,7 +1381,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       }
     }
     if config.video && !hasVideo { link.dropVideo("JPEG failed or exceeded packet budget") }
-    if hasVideo, board.reviewEnabled, let crop = crop as? String,
+    if board.reviewEnabled, let crop = crop as? String,
       packet.count + crop.utf8.count < 175000, let split = packet.firstIndex(of: 10)
     {
       meta["reviewCrop"] = crop

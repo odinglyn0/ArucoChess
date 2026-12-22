@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import Scene from "./Scene";
+import GradCam, { useGradCam } from "./GradCam";
 import "./style.css";
 
 const pieces = {
@@ -483,11 +484,15 @@ function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy })
   const [w, h] = frame?.resolution || [16, 9];
   const matched = !report.feed || frame?.feed === report.feed;
   const masked = report.feed === "redacted";
+  const [showHeat, setShowHeat] = useState(true);
+  const reviewing = !!frame?.recognition?.reviewEnabled;
+  const visible = reviewing && !!image && matched && !blank && !masked;
+  const heat = useGradCam(sid, visible && showHeat, frame);
   return (
     <section className="card feed">
       <div className="row">
         <h3>
-          <Camera /> Camera feed
+          <Camera /> Camera preview
         </h3>
         <button
           disabled={blank}
@@ -500,7 +505,7 @@ function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy })
       </div>
       <fieldset
         className="choice"
-        aria-label="Camera feed mode"
+        aria-label="Camera preview mode"
         disabled={busy || !!target}
       >
         {Object.entries({
@@ -528,15 +533,26 @@ function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy })
         {target && target !== feed
           ? "Waiting for iPhone…"
           : feed === "blank"
-            ? "Video off · telemetry continues without camera images."
+            ? "Preview hidden · recognition continues in colour."
             : feed === "redacted"
               ? frame?.tags?.some((tag) => !tag.held)
-                ? "Only freshly detected markers are visible."
+                ? "Only fresh markers are visible in the preview."
                 : "No tags in view · choose Grayscale or Colour to see the whole scene."
               : "The entire camera view is being sent."}
       </small>
-      <Snapshot key={sid} sid={sid} disabled={blank || busy} />
-      {frame?.recognition?.reviewEnabled && <small>Sharing colour board crops with the vision server</small>}
+      <Snapshot key={sid} sid={sid} disabled={busy} />
+      {reviewing && (
+        <div className="row review">
+          <small>DINOv2 · colour board{heat ? " · " + heat.inferenceMs + " ms" : ""}</small>
+          {visible && (
+            <button type="button" className="text" aria-pressed={showHeat}
+              title="Warmer areas contributed more to the last DINOv2 match within each square"
+              onClick={() => setShowHeat(!showHeat)}>
+              <span aria-hidden="true" /> Grad-CAM
+            </button>
+          )}
+        </div>
+      )}
       <div
         className={"screen" + (blank ? " blank" : "")}
         style={{ aspectRatio: w / h }}
@@ -548,6 +564,7 @@ function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy })
             ) : (
               <span>{frame ? "Telemetry only" : "Waiting for frames"}</span>
             )}
+            {heat && <GradCam frame={frame} map={heat} />}
             {overlay && frame && matched && (
               <svg viewBox={`0 0 ${w} ${h}`}>
                 {frame.calibration?.index != null && (

@@ -826,3 +826,27 @@ pre {
     grid-template-columns: 1fr;
   }
 }
+.review {
+  margin-top: 10px;
+}
+.review button span {
+  width: 30px;
+  height: 6px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, #18b2ff, #4bebbe, #ffd23e, #ff4c2c);
+}
+.review button[aria-pressed="false"] span {
+  background: var(--line);
+}
+.gradcam {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.5;
+}
+.gradcam img {
+  width: 512px;
+  height: 512px;
+  max-width: none;
+  transform-origin: 0 0;
+}

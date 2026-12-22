@@ -237,6 +237,10 @@ struct Game {
     }
   }
 
+  var uncertain: Bool {
+    !pending.isEmpty || status == "Waiting for a legal move" || status == "Waiting for capture evidence"
+  }
+
   private var confirmed: Bool { votes >= 3 && last - since >= 0.12 && !missed }
 
   private mutating func resetObservations() {
@@ -271,7 +275,7 @@ struct Game {
   }
 
   var report: [String: Any] {
-    let request = confirmed && reviewing && needsReview && reviewMessage.isEmpty
+    let request = reviewing && needsReview && !missed && votes > 0
     let options = confirmed && (pending.count > 1 || needsReview && (reviewing || !reviewMessage.isEmpty))
     var result: [String: Any] = [
       "squares": position.squares, "turn": position.side, "ply": moves.count,
@@ -282,13 +286,17 @@ struct Game {
     ]
     if let outcome { result["outcome"] = outcome }
     if let illegal { result["illegal"] = illegal }
-    if request { result["proposal"] = proposal }
+    if request {
+      result["proposal"] = proposal
+      result["reviewMoves"] = pending.map(\.notation)
+      result["reviewReady"] = confirmed
+    }
     if !reviewMessage.isEmpty { result["review"] = reviewMessage }
     return result
   }
 
   mutating func review(_ id: String, move: String?, at now: Double) throws -> String? {
-    guard reviewing, needsReview, confirmed, !id.isEmpty, id == proposal, reviewMessage.isEmpty,
+    guard reviewing, needsReview, confirmed, !id.isEmpty, id == proposal, reviewMessage.isEmpty || move != nil,
       now >= last && now - last < 0.85 else { throw BoardError.stale }
     if let move {
       guard pending.contains(where: { $0.notation == move }) else { throw BoardError.invalid }
@@ -298,14 +306,41 @@ struct Game {
     return nil
   }
 
+  func alternatives(to name: String) -> [String] {
+    guard let selected = legal.first(where: { $0.notation == name }), selected.squares.count == 2,
+      selected.promotion.isEmpty, position.squares[selected.to].isEmpty,
+      position.squares[selected.from].last != "K" else { return [] }
+    return legal.filter {
+      $0.from == selected.from && $0.to != selected.to && $0.squares.count == 2
+        && $0.promotion.isEmpty && position.squares[$0.to].isEmpty
+    }.map(\.notation)
+  }
+
+  func replacingLast(_ move: String, at now: Double, frame: Double) throws -> Game {
+    guard reviewing, pending.isEmpty, outcome == nil, let old = moves.last,
+      frame <= now, now - frame < 1.8, now >= last && now - last < 0.6
+    else { throw BoardError.stale }
+    var previous = try Game(moves: Array(moves.dropLast()))
+    guard previous.alternatives(to: old).contains(move),
+      let original = previous.legal.first(where: { $0.notation == old }),
+      let change = previous.legal.first(where: { $0.notation == move }),
+      occupancy[original.from] < 0.4, occupancy[original.to] < 0.4,
+      occupancy[change.to] != 0.5, occupancy[change.to] > 0.6 || activity[change.to] >= 18
+    else { throw BoardError.invalid }
+    try previous.play(move)
+    return previous
+  }
+
   mutating func verifyBoard(_ move: String?, at now: Double, frame: Double) throws {
     guard reviewing, pending.isEmpty, occupancy.count == 64,
       frame <= now, now - frame < 1.8, now >= last && now - last < 0.6
     else { throw BoardError.stale }
     if let move {
-      guard outcome == nil, let change = legal.first(where: { $0.notation == move }),
+      guard outcome == nil, illegal == nil, let change = legal.first(where: { $0.notation == move }),
         change.removed == nil, change.rook == nil, change.promotion.isEmpty,
-        occupancy[change.from] < 0.4, occupancy[change.to] != 0.5,
+        occupancy[change.from] != 0.5, occupancy[change.to] != 0.5,
+        occupancy[change.from] < 0.4 || (position.side == "b" && activity[change.from] > 0
+          && activity[change.from] < 32 && activity[change.to] > 50 && occupancy[change.to] > 0.55),
         occupancy[change.to] > 0.6 || activity[change.to] >= 18
       else { throw BoardError.invalid }
       try play(move)
@@ -554,6 +589,7 @@ struct Game {
       reviewMessage = ""
       needsReview = names.count > 1 || p[first.from] >= 0.2 || p[first.to] <= 0.8
         || !board[first.to].isEmpty
+        || position.side == "b" && (first.to / 8 + first.to % 8) % 2 == 1
     }
     lastPatterns = patterns
     lastShades = shades

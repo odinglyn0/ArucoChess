@@ -265,8 +265,9 @@ final class MoveTrackingTests: XCTestCase {
     XCTAssertThrowsError(try camera.game.review(id, move: "e4d5", at: camera.now + 1))
     XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
     XCTAssertNil(try camera.game.review(id, move: nil, at: camera.now))
-    XCTAssertNil(camera.game.report["proposal"])
-    XCTAssertThrowsError(try camera.game.review(id, move: "e4d5", at: camera.now))
+    XCTAssertEqual(camera.game.report["proposal"] as? String, id)
+    XCTAssertThrowsError(try camera.game.review(id, move: nil, at: camera.now))
+    XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
   }
 
   func testCaptureReferenceSurvivesDelayedReview() throws {

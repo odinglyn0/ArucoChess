@@ -117,7 +117,7 @@ async def local(request, handler):
     result.headers["Cache-Control"] = "no-store"
     result.headers["Content-Security-Policy"] = (
         "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; "
-        "frame-ancestors 'none'; connect-src 'self' ws://127.0.0.1:8787"
+        "frame-ancestors 'none'; connect-src 'self' ws://127.0.0.1:8787 ws://127.0.0.1:8788"
     )
     return result
 
