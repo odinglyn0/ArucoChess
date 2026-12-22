@@ -1173,8 +1173,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     {
       log(change)
     }
-    let locked = (meta["grid"] as? [Any])?.count == 9 && meta["gridHeld"] as? Bool != true
-    audio.localisation(lost: board.mode == "track" && link.joined && !locked, now: frame.timestamp)
     if let report = meta["recognition"] as? [String: Any] {
       if let move = meta["played"] as? String {
         log("confirmed " + move)

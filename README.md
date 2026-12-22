@@ -63,7 +63,7 @@ During a paired session a sustained low-contrast reading can request a one-secon
 
 ## Detection sounds
 
-The phone plays a short high beep at full app gain when it accepts a corner or confirms a move. A low “localise, localise” callout repeats while the paired camera loses board lock in tracking mode. A high descending chirp indicates dropped video at most once per clock minute. The allowance resets at the next minute boundary. The log and drop counter still record every drop. A five-note motor-like startup cue plays after all corners are visible and the first mesh correction has been stable for three observations. It suppresses drop chirps during playback. A double rising whoop warns when delivered bitrate falls by more than 40% for a second alongside network delay or a blocked stream. It rearms after recovery and has a 30-second cooldown. Use the iPhone media volume to set loudness. Playback follows the active output route, including headphones.
+The phone plays a short high beep at full app gain when it accepts a corner or confirms a move. A high descending chirp indicates dropped video at most once per clock minute. The allowance resets at the next minute boundary. The log and drop counter still record every drop. A five-note motor-like startup cue plays after all corners are visible and the first mesh correction has been stable for three observations. It suppresses drop chirps during playback. A double rising whoop warns when delivered bitrate falls by more than 40% for a second alongside network delay or a blocked stream. It rearms after recovery and has a 30-second cooldown. Use the iPhone media volume to set loudness. Playback follows the active output route, including headphones.
 
 ## Transport and data lifetime
 

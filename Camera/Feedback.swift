@@ -61,58 +61,8 @@ struct BitrateAlert {
   }
 }
 
-struct Localiser {
-  private var missing: Double?
-  private var next = 0.0
-
-  mutating func update(lost: Bool, now: Double) -> Bool {
-    guard lost else {
-      missing = nil
-      next = 0
-      return false
-    }
-    if missing == nil { missing = now; next = now + 1.25 }
-    guard now >= next else { return false }
-    next = now + 2.1
-    return true
-  }
-}
-
-@MainActor
-private final class Callout {
-  static let shared = Callout()
-  private let speech = AVSpeechSynthesizer()
-  private let voice = AVSpeechSynthesisVoice(language: "en-GB")
-
-  func play() {
-    guard !speech.isSpeaking else { return }
-    speech.usesApplicationAudioSession = false
-    let words = AVSpeechUtterance(string: "Localise, localise")
-    words.voice = voice
-    words.pitchMultiplier = 0.68
-    words.rate = 0.56
-    words.volume = 1
-    speech.speak(words)
-  }
-
-  func stop() { speech.stopSpeaking(at: .immediate) }
-}
-
 final class MediaFeedback {
   private var drops = DropChirp()
-  private var localiser = Localiser()
-  private var calling = false
-
-  func localisation(lost: Bool, now: Double) {
-    if localiser.update(lost: lost, now: now) {
-      calling = true
-      DispatchQueue.main.async { Callout.shared.play() }
-    } else if calling && !lost {
-      calling = false
-      DispatchQueue.main.async { Callout.shared.stop() }
-    }
-  }
-
   private let engine = AVAudioEngine()
   private let player = AVAudioPlayerNode()
   private let status = AVAudioPlayerNode()
@@ -204,7 +154,6 @@ final class MediaFeedback {
   }
 
   func stop() {
-    localisation(lost: false, now: 0)
     guard active else { return }
     status.stop()
     player.stop()
