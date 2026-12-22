@@ -1,14 +1,62 @@
+import asyncio
 import base64
 import io
 import secrets
 import unittest
 import zipfile
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+import reviewer
 from reviewer import Recovery, Votes, index, recover, verdict
 from snapshot import Photo
+
+
+class ConnectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reviewer_resumes_after_pairing_and_socket_loss(self):
+        connections = asyncio.Queue()
+        commands = asyncio.Queue()
+
+        async def live(request):
+            socket = web.WebSocketResponse()
+            await socket.prepare(request)
+            await connections.put(socket)
+            async for _ in socket:
+                break
+            return socket
+
+        async def command(request):
+            body = await request.json()
+            if body.get("enabled"):
+                await commands.put(body["sid"])
+            return web.json_response({})
+
+        app = web.Application()
+        app.router.add_get("/live", live)
+        app.router.add_post("/api/command", command)
+        async with TestServer(app) as server:
+            origin = str(server.make_url("/")).rstrip("/")
+            with patch.object(reviewer, "ORIGIN", origin), patch.object(reviewer, "Overlay", return_value=AsyncMock()):
+                task = asyncio.create_task(reviewer.run(SimpleNamespace(references=[1]), False))
+                try:
+                    for sid in ("one", "two", "three"):
+                        socket = await asyncio.wait_for(connections.get(), 3)
+                        await socket.send_json(dict(phase="pair", sid=sid))
+                        await socket.send_json(dict(phase="live", sid=sid, report=dict(mode="track")))
+                        self.assertEqual(await asyncio.wait_for(commands.get(), 3), sid)
+                        if sid == "one":
+                            await socket.send_json(dict(phase="idle"))
+                        elif sid == "two":
+                            await socket.close()
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
 
 
 class ReviewTests(unittest.TestCase):
@@ -25,6 +73,19 @@ class ReviewTests(unittest.TestCase):
         self.assertIsNone(votes.update(self.game, self.scores, 2))
         self.assertIsNone(votes.update(self.game, self.scores, 2))
         self.assertEqual(votes.update(self.game, self.scores, 400)["move"], "e4d5")
+
+    def test_inconclusive_after_three_frames_still_accepts_later_consensus(self):
+        votes = Votes()
+        self.scores[index("d5")]["bP"] = 0.89
+        self.assertIsNone(votes.update(self.game, self.scores, 100))
+        self.assertIsNone(votes.update(self.game, self.scores, 270))
+        answer = votes.update(self.game, self.scores, 440)
+        self.assertFalse(answer["conflict"])
+        self.assertNotIn("move", answer)
+        self.game["review"] = "inconclusive"
+        self.scores[index("d5")]["bP"] = 0.3
+        self.assertIsNone(votes.update(self.game, self.scores, 610))
+        self.assertEqual(votes.update(self.game, self.scores, 780)["move"], "e4d5")
 
     def test_conflicting_piece_or_small_margin(self):
         self.scores[index("d5")]["bP"] = 0.89

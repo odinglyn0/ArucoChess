@@ -349,7 +349,7 @@ final class MoveTrackingTests: XCTestCase {
     try camera.confirm("d7d5")
     camera.p[36] = 0.03
     camera.patterns[36] = Data(repeating: 100, count: 36)
-    camera.patterns[27] = Data(repeating: 124, count: 36)
+    camera.patterns[27] = Data(Array(repeating: UInt8(101), count: 18) + Array(repeating: UInt8(147), count: 18))
     camera.shades[27] = 0.53
     for move in ["e4d5", "d8d5"] {
       var detected: String?
@@ -361,7 +361,7 @@ final class MoveTrackingTests: XCTestCase {
       try camera.game.play(try XCTUnwrap(detected))
       camera.p[3] = 0.04
       camera.patterns[3] = Data(repeating: 108, count: 36)
-      camera.patterns[27] = Data(repeating: 58, count: 36)
+      camera.patterns[27] = Data(Array(repeating: UInt8(5), count: 18) + Array(repeating: UInt8(111), count: 18))
       camera.shades[27] = 0.27
     }
   }

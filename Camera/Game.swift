@@ -680,7 +680,7 @@ struct Game {
     if reviewing && (p[first.from] >= 0.2 || p[first.to] <= 0.8) { needsReview = true }
     if confirmed && needsReview && (reviewing || !reviewMessage.isEmpty) {
       let delta = shades[first.to] - references[first.to].tone - shift
-      let strongCapture = !board[first.to].isEmpty && (activity[first.to] >= 105 || p[first.to] > 0.9)
+      let strongCapture = !board[first.to].isEmpty && (activity[first.to] >= 105 || p[first.to] > 0.9 && activity[first.to] >= 32)
         && differences[first.to] >= 0.17 && (position.side == "w" ? delta : -delta) >= 0.12
       let strongArrival = board[first.to].isEmpty && p[first.to] > 0.9 && differences[first.to] > 0.12
       let clear = names.count == 1 && p[first.from] < 0.12 && differences[first.from] >= 0.02
