@@ -96,6 +96,7 @@ final class Link {
   var log: (String) -> Void = { _ in }
   var received: ([String: Any]) throws -> Void = { _ in }
   var report: () -> [String: Any] = { [:] }
+  var expectingReview: () -> Bool = { false }
   var expired: () -> Void = {}
   var authorised: () -> Void = {}
 
@@ -191,7 +192,7 @@ final class Link {
     var state = report()
     state["error"] = failure
     rpc("pulse", ["token": token, "ack": revision, "observation": state]) { [self] result in
-      var delay = 0.65
+      var delay = self.expectingReview() ? 0.18 : 0.65
       if let row = result as? [String: Any] {
         self.lastSuccess = Date()
         if !self.authenticated {

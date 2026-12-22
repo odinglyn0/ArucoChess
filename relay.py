@@ -17,6 +17,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from snapshot import capture
 import segno
 import psutil
 
@@ -116,7 +117,7 @@ async def local(request, handler):
     result.headers["Cache-Control"] = "no-store"
     result.headers["Content-Security-Policy"] = (
         "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; "
-        "frame-ancestors 'none'; connect-src 'self' ws://127.0.0.1:8787"
+        "frame-ancestors 'none'; connect-src 'self' ws://127.0.0.1:8787 ws://127.0.0.1:8788"
     )
     return result
 
@@ -237,6 +238,8 @@ class Session:
         await self.table.request("DELETE", {**self.where, "select": "id"})
 
     async def command(self, data):
+        if data.get("sid", self.sid) != self.sid:
+            raise CloudError("Camera session changed.")
         if self.state.get("phase") != "live" or self.state.get("pending"):
             raise CloudError("Wait for the phone to finish the previous command.")
         number = self.state["revision"]
@@ -497,6 +500,21 @@ class Dashboard:
                                 headers={"Content-Disposition": "attachment; filename=device-trace.txt"})
         return web.json_response(session.trace.latest(request.query.get("q", "")[:100].casefold()))
 
+    async def snapshot(self, request):
+        session = self.session
+        data = await request.json()
+        if not session or session.sid != data.get("sid") or data.get("fullFrame") is not True:
+            raise CloudError("Request a full frame from the current camera.")
+        try:
+            photo = await capture(session.table.project, session.table.anon, session.sid)
+        except (ValueError, TimeoutError, aiohttp.ClientError, ConnectionError):
+            raise CloudError("Photo unavailable. Check the phone and try again.") from None
+        if session is not self.session or session.closed:
+            raise CloudError("Camera session changed.")
+        return web.Response(body=photo, content_type="application/zip", headers={
+            "Content-Disposition": "attachment; filename=chess-frame.zip"
+        })
+
     async def index(self, request):
         return web.FileResponse(DIST / "index.html")
 
@@ -517,6 +535,7 @@ class Dashboard:
         app.router.add_get("/pair.svg", self.qr)
         app.router.add_get("/live", self.stream)
         app.router.add_get("/trace", self.trace)
+        app.router.add_post("/api/snapshot", self.snapshot)
         app.router.add_post("/api/{operation}", self.action)
         app.router.add_static("/assets", DIST / "assets")
         return app

@@ -445,7 +445,9 @@ struct BoardModel {
             uv=Mat(gray.rows/2,gray.cols/2,CV_8UC2,CVPixelBufferGetBaseAddressOfPlane(buffer,1),
                    CVPixelBufferGetBytesPerRowOfPlane(buffer,1));
         }
-        result = [self analyze:gray uv:uv settings:settings];
+        NSMutableDictionary *options=[settings mutableCopy];
+        options[@"fullRange"]=@(CVPixelBufferGetPixelFormatType(buffer)==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        result = [self analyze:gray uv:uv settings:options];
     } catch (const cv::Exception &error) {
         result = @{@"problem": [NSString stringWithUTF8String:error.what()]};
     }
@@ -489,7 +491,20 @@ struct BoardModel {
     std::vector<int> ids;
     std::vector<Points> rejected;
     std::vector<int> families;
-    _engine->detectMarkersMultiDict(gray, corners, ids, rejected, families);
+    Mat search = gray;
+    if ([settings[@"fastSearch"] boolValue] && gray.cols > 1200) {
+        double scale = 1152.0 / gray.cols;
+        resize(gray,search,cv::Size(),scale,scale,INTER_LINEAR);
+    }
+    _engine->detectMarkersMultiDict(search, corners, ids, rejected, families);
+    if (search.cols != gray.cols) {
+        for (auto *set : {&corners, &rejected}) {
+            for (auto &tag : *set) for (auto &p : tag) {
+                p.x = (p.x + 0.5f) * gray.cols / search.cols - 0.5f;
+                p.y = (p.y + 0.5f) * gray.rows / search.rows - 0.5f;
+            }
+        }
+    }
     if (families.size()!=ids.size() || corners.size()!=ids.size()) return @{};
     int votes[3]={};
     for(int i=(int)ids.size()-1;i>=0;--i) {
@@ -552,8 +567,8 @@ struct BoardModel {
     }
     NSMutableDictionary *output = [@{@"tags": markers, @"grid": grid, @"fit": fit, @"seen": @(src.size())} mutableCopy];
     if ([settings[@"tracking"] boolValue]) {
-        bool anchored=mapped && (visible.size()>=3 || [fit[@"source"] isEqual:@"surface"]);
-        _occupancy.update(gray,uv,_board.mesh.pixels,settings,output,anchored);
+        bool anchored=mapped && ![fit[@"source"] isEqual:@"optical flow"];
+        _occupancy.update(raw,uv,_board.mesh.pixels,settings,output,anchored);
     }
     if (ids.empty() && votes[winner-4]) output[@"alternativeFamily"]=@(winner);
     output[@"gain"]=@(_gain);

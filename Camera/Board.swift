@@ -36,6 +36,8 @@ struct Settings: Codable, Equatable {
 struct Library: Codable {
   var settings = Settings()
   var moves: [String]?
+  var previousGame: [String]?
+  var previousOutcome: String?
 }
 
 enum BoardError: String, Error {
@@ -193,6 +195,24 @@ final class Board {
   private(set) var library: Library
   private(set) var mode = "track"
   private var game: Game
+  private var stream = UUID().uuidString
+  private var reviewUntil = -Double.infinity
+  private var nextCrop = 0.0
+  private var sharedFrames = [Int]()
+  private var alternatives = [String]()
+  private var correctionUntil = -Double.infinity
+  private var lastAudit = -Double.infinity
+  private var reacquiring = false
+  private var burstUntil = 0.0
+  private var previousChanges = Set<Int>()
+  var expectingReview: Bool {
+    reviewEnabled && ProcessInfo.processInfo.systemUptime < burstUntil
+  }
+  private var fastSearch = false
+  private var serverMove: String?
+  var reviewEnabled: Bool {
+    mode == "track" && ProcessInfo.processInfo.systemUptime < reviewUntil
+  }
   private(set) var scan = CornerScan()
   var onCorner: (Int, Int) -> Void = { _, _ in }
   private var history = TagHistory()
@@ -246,15 +266,31 @@ final class Board {
   }
 
   func resetCapture() {
+    fastSearch = false
+    alternatives.removeAll()
+    reacquiring = true
+    lastAudit = -.infinity
+    nextCrop = 0
+    previousChanges.removeAll()
+    reviewUntil = -.infinity
+    sharedFrames.removeAll()
+    serverMove = nil
+    stream = UUID().uuidString
     history = TagHistory()
     game.pause("Looking for board")
   }
 
   private func save(_ next: Game) throws {
     var copy = library
+    if next.moves.isEmpty && !game.moves.isEmpty {
+      copy.previousGame = game.moves
+      copy.previousOutcome = game.outcome ?? "Board reset"
+    }
     copy.moves = next.moves
     try db.write(copy)
     library = copy
+    alternatives.removeAll()
+    sharedFrames.removeAll()
     game = next
   }
 
@@ -287,6 +323,55 @@ final class Board {
       }
       try capture(step: step, id: id, now: ProcessInfo.processInfo.systemUptime)
       return
+    case "reviewBoard":
+      guard mode == "track", let enabled = cmd["enabled"] as? Bool
+      else { throw BoardError.invalid }
+      if !enabled || !reviewEnabled {
+        sharedFrames.removeAll()
+        nextCrop = 0
+      }
+      if let seq = cmd["audit"] as? Int, sharedFrames.contains(seq) {
+        lastAudit = Double(seq) / 1000
+      }
+      reviewUntil = enabled ? ProcessInfo.processInfo.systemUptime + 25 : -.infinity
+    case "reviewPosition":
+      guard reviewEnabled, cmd["revision"] as? String == game.revision,
+        let seq = cmd["seq"] as? Int, sharedFrames.contains(seq),
+        let frames = cmd["frames"] as? [Int], frames.last == seq,
+        Set(frames).count >= 3, frames.allSatisfy(sharedFrames.contains),
+        cmd["move"] is String || cmd["start"] as? Bool == true
+      else { throw BoardError.stale }
+      var next = game
+      let move = cmd["move"] as? String
+      let now = ProcessInfo.processInfo.systemUptime
+      if let move, cmd["replace"] as? Bool == true {
+        guard now < correctionUntil, alternatives.contains(move) else { throw BoardError.stale }
+        next = try game.replacingLast(move, at: now, frame: Double(seq) / 1000)
+      } else {
+        try next.verifyBoard(move, at: now, frame: Double(seq) / 1000)
+      }
+      if let move {
+        try save(next)
+        serverMove = move
+        stream = UUID().uuidString
+      } else {
+        game = next
+      }
+      sharedFrames.removeAll()
+    case "reviewResult":
+      guard reviewEnabled, cmd["revision"] as? String == game.revision,
+        let seq = cmd["seq"] as? Int, sharedFrames.contains(seq),
+        ProcessInfo.processInfo.systemUptime - Double(seq) / 1000 < 1.8,
+        let id = cmd["proposal"] as? String else { throw BoardError.stale }
+      if let name = try game.review(
+        id, move: cmd["move"] as? String, at: ProcessInfo.processInfo.systemUptime,
+        conflict: cmd["conflict"] as? Bool == true) {
+        var next = game
+        try next.play(name)
+        try save(next)
+        serverMove = name
+        stream = UUID().uuidString
+      }
     case "undo", "newGame", "move":
       guard mode == "track", cmd["revision"] as? String == game.revision else {
         throw BoardError.invalid
@@ -302,6 +387,7 @@ final class Board {
         try next.play(name)
         try save(next)
       }
+      stream = UUID().uuidString
     default: throw BoardError.invalid
     }
   }
@@ -368,10 +454,15 @@ final class Board {
     let hold = Double(settings.holdMs ?? 450) / 1000
     var parameters = settings.detector.merging(motion) { _, new in new }
     parameters["time"] = now
+    parameters["fastSearch"] = fastSearch
     parameters["tracking"] = mode == "track"
-    parameters["revision"] = game.revision
-    parameters["interval"] = settings.fps < 8 ? 0.36 : 0.14
+    parameters["stream"] = stream
+    if reviewEnabled {
+      parameters["reviewEnabled"] = true
+      if now >= nextCrop { parameters["reviewCrop"] = true }
+    }
     var result = detector.observe(buffer, settings: parameters)
+    fastSearch = mode == "track" && settings.fps <= 10 && (result["seen"] as? Int ?? 0) >= 3
     if let proposal = result.removeValue(forKey: "alternativeFamily") as? Int,
       !scan.ids.contains(where: { $0 != nil })
     {
@@ -395,21 +486,86 @@ final class Board {
       }
     }
     if mode == "track" {
-      let fit = result["fit"] as? [String: Any]
+      if let serverMove {
+        result["played"] = serverMove
+        result["verified"] = true
+        self.serverMove = nil
+      }
+      let samples = result.removeValue(forKey: "samples") as? [[String: Any]] ?? []
+      for sample in samples where sample["stream"] as? String == stream {
+        guard let probabilities = sample["occupied"] as? [Double],
+          let levels = sample["tone"] as? [Double], let time = sample["time"] as? Double,
+          let tiles = sample["patterns"] as? [Data]
+        else { continue }
+        result["sampleAgeMs"] = Int((now - time) * 1000)
+        result["evidence"] = probabilities.map { Int(($0 * 100).rounded()) }
+        if sample["transitional"] as? Bool == true { continue }
+        let move = game.read(
+          probabilities, shades: levels, at: time, patterns: tiles, reviewer: reviewEnabled,
+          obscured: sample["obscured"] as? [Int] ?? [])
+        result["appearance"] = game.appearance
+        result["texture"] = tiles.map(Game.contrast)
+        if game.resetDetected {
+          do {
+            try save(Game())
+            stream = UUID().uuidString
+            result["reset"] = true
+          } catch { game.pause("Could not save new game") }
+        } else if let move {
+          do {
+            let choices = reviewEnabled ? game.alternatives(to: move) : []
+            var next = game
+            try next.play(move)
+            try save(next)
+            alternatives = choices
+            correctionUntil = now + 8
+            result["played"] = move
+          } catch { game.pause("Could not save move") }
+        }
+      }
       if let reason = result["paused"] as? String {
-        game.pause(reason)
-      } else if let sample = result.removeValue(forKey: "sample") as? [String: Any],
-        let probabilities = sample["occupied"] as? [Double], let levels = sample["tone"] as? [Double],
-        let time = sample["time"] as? Double,
-        let move = game.read(probabilities, shades: levels, at: time) {
-        do {
-          var next = game
-          try next.play(move)
-          try save(next)
-          result["played"] = move
-        } catch { game.pause("Could not save move") }
-      } else if fit == nil { game.pause("Looking for board") }
-      result["recognition"] = game.report
+        game.unavailable(reason, at: now)
+      } else if result["fit"] == nil {
+        game.unavailable("Looking for board", at: now)
+      }
+      var report = game.report
+      let fit = result["fit"] as? [String: Any]
+      let usable = result["paused"] == nil && (result["seen"] as? Int ?? 0) >= 3
+        && (fit?["segments"] as? Int ?? 0) >= 55 && (fit?["cells"] as? Int ?? 0) >= 6
+      if !usable {
+        reacquiring = true
+        nextCrop = 0
+        sharedFrames.removeAll()
+        result.removeValue(forKey: "reviewCrop")
+      } else {
+        let changes = Set(game.appearance.indices.filter { game.appearance[$0] >= 10 })
+        if reacquiring || result["played"] != nil || !changes.isSubset(of: previousChanges) {
+          burstUntil = now + 1.6
+        }
+        previousChanges = changes
+        let urgent = report["proposal"] != nil || report["illegal"] != nil || game.uncertain
+        let waiting = report["proposal"] != nil && report["review"] == nil
+        let interval = waiting || now < burstUntil ? 0.15 : urgent ? 0.45 : 1.0
+        if result["reviewCrop"] != nil {
+          result["reviewReason"] = reacquiring ? "reacquired" : urgent ? "uncertain" : "periodic"
+          sharedFrames = Array(sharedFrames.suffix(15)) + [Int(now * 1000)]
+          nextCrop = now + interval
+          reacquiring = false
+        } else if urgent || now < burstUntil {
+          nextCrop = min(nextCrop, now + 0.09)
+        }
+      }
+      report["reviewEnabled"] = reviewEnabled
+      if reviewEnabled && now < correctionUntil && !alternatives.isEmpty {
+        report["alternatives"] = alternatives
+      }
+      if reviewEnabled && now >= lastAudit && now - lastAudit < 25 {
+        report["auditAgeMs"] = Int((now - lastAudit) * 1000)
+      }
+      if let previous = library.previousOutcome, game.moves.isEmpty {
+        report["previous"] = previous
+      }
+      result["recognition"] = report
     }
     if hold > 0 { history.smooth(&result, at: now, hold: hold) }
     return result

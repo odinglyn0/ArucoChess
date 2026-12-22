@@ -18,8 +18,11 @@ import {
   ScanLine,
   Smartphone,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import Scene from "./Scene";
+import GradCam, { useGradCam } from "./GradCam";
 import "./style.css";
 
 const pieces = {
@@ -439,7 +442,61 @@ function Mesh({ frame }) {
   );
 }
 
-function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
+function Snapshot({ sid, disabled }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  async function capture() {
+    setSaving(true);
+    setError("");
+    try {
+      const response = await fetch("/api/snapshot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sid, fullFrame: true }),
+      });
+      if (!response.ok) throw new Error((await response.json()).error);
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = `chess-frame-${Date.now()}.zip`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <div>
+      <button disabled={disabled || saving} onClick={capture}>
+        <Camera /> {saving ? "Receiving photo…" : "Capture full-resolution photo"}
+      </button>
+      <small role="status">{error || "Downloads an unmasked colour photo and sensor data, in any preview mode."}</small>
+    </div>
+  );
+}
+
+function squareList(indices) {
+  return indices.map((i) => "abcdefgh"[i % 8] + (8 - Math.floor(i / 8))).join(", ");
+}
+
+function Glare({ frame, sid }) {
+  const [last, remember] = useState(null);
+  const revision = frame?.recognition?.revision;
+  useEffect(() => {
+    if (frame?.fused?.length) remember({ sid, revision, seq: frame.seq, squares: frame.fused });
+  }, [sid, revision, frame]);
+  const age = frame && last ? frame.seq - last.seq : Infinity;
+  const recent = last?.sid === sid && revision && revision === last?.revision && age >= 0 && age < 35000;
+  if (recent && (!frame.obscured?.length || frame.obscured.every((i) => last.squares.includes(i)))) {
+    return <small className="fusion">Exposure fusion · {squareList(last.squares)} · {Math.floor(age / 1000)} s ago</small>;
+  }
+  if (frame?.bracket) return <small className="fusion">Checking a darker exposure…</small>;
+  if (!frame?.obscured?.length) return null;
+  return <small className="glare">Glare obscures {squareList(frame.obscured)} · Checking for a clearer view</small>;
+}
+
+function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy }) {
   const { feed } = report;
   const [target, setTarget] = useState(null);
   useEffect(() => {
@@ -449,14 +506,20 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
   const [w, h] = frame?.resolution || [16, 9];
   const matched = !report.feed || frame?.feed === report.feed;
   const masked = report.feed === "redacted";
+  const [showHeat, setShowHeat] = useState(true);
+  const reviewing = !!frame?.recognition?.reviewEnabled;
+  const visible = reviewing && !!image && matched && !blank && !masked;
+  const [inspect, setInspect] = useState(false);
+  const closeUp = visible && inspect;
+  const heat = useGradCam(sid, visible && (showHeat || inspect), frame);
   return (
     <section className="card feed">
       <div className="row">
         <h3>
-          <Camera /> Camera feed
+          <Camera /> Camera preview
         </h3>
         <button
-          disabled={blank}
+          disabled={blank || closeUp}
           className="text"
           onClick={() => setOverlay(!overlay)}
         >
@@ -466,7 +529,7 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
       </div>
       <fieldset
         className="choice"
-        aria-label="Camera feed mode"
+        aria-label="Camera preview mode"
         disabled={busy || !!target}
       >
         {Object.entries({
@@ -494,24 +557,52 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
         {target && target !== feed
           ? "Waiting for iPhone…"
           : feed === "blank"
-            ? "Video off · telemetry continues without camera images."
+            ? "Preview hidden · recognition continues in colour."
             : feed === "redacted"
               ? frame?.tags?.some((tag) => !tag.held)
-                ? "Only freshly detected markers are visible."
+                ? "Only fresh markers are visible in the preview."
                 : "No tags in view · choose Grayscale or Colour to see the whole scene."
               : "The entire camera view is being sent."}
       </small>
+      <Snapshot key={sid} sid={sid} disabled={busy} />
+      {reviewing && (
+        <div className="row review">
+          <small>DINOv2 · colour board{heat ? " · " + heat.inferenceMs + " ms" : ""}</small>
+          {visible && (
+            <button type="button" className="text" aria-pressed={showHeat}
+              title="Warmer areas contributed more to the last DINOv2 match within each square"
+              onClick={() => setShowHeat(!showHeat)}>
+              <span aria-hidden="true" /> Grad-CAM
+            </button>
+          )}
+          {visible && (
+            <button type="button" className="text" aria-pressed={inspect}
+              title={inspect ? "Back to live camera" : "Inspect the exact board image DINOv2 classified"}
+              onClick={() => setInspect(!inspect)}>
+              {inspect ? <ZoomOut /> : <ZoomIn />} {inspect ? "Live" : "Last scan"}
+            </button>
+          )}
+        </div>
+      )}
+      <Glare frame={frame} sid={sid} />
       <div
         className={"screen" + (blank ? " blank" : "")}
         style={{ aspectRatio: w / h }}
       >
-        {!blank && (
+        {closeUp && (heat ? (
+          <div className="scan">
+            <img alt="Last DINOv2 board scan" src={"data:image/jpeg;base64," + heat.jpeg} />
+            {showHeat && <img alt="" className="activation" src={"data:image/png;base64," + heat.png} />}
+          </div>
+        ) : <span>Waiting for a clear board…</span>)}
+        {!blank && !closeUp && (
           <>
             {image && matched ? (
               <img alt="iPhone live camera" src={image} />
             ) : (
               <span>{frame ? "Telemetry only" : "Waiting for frames"}</span>
             )}
+            {heat && <GradCam frame={frame} map={heat} />}
             {overlay && frame && matched && (
               <svg viewBox={`0 0 ${w} ${h}`}>
                 {frame.calibration?.index != null && (
@@ -805,6 +896,24 @@ function Measurements({ current, history, fit, held }) {
   );
 }
 
+function CorrectMove({ game, command }) {
+  const [choice, select] = useState("");
+  return (
+    <details open={game.resolve || undefined}>
+      <summary>Record a missed move</summary>
+      <div className="move-tools">
+        <select aria-label="Legal move" value={choice} onChange={(event) => select(event.target.value)}>
+          <option value="">Select move</option>
+          {game.legal.map((move) => <option key={move}>{move}</option>)}
+        </select>
+        <button disabled={!choice} onClick={() => command({ type: "move", move: choice, revision: game.revision })}>
+          Record
+        </button>
+      </div>
+    </details>
+  );
+}
+
 function Moves({ game, command, busy, dimensions }) {
   if (!game)
     return <section className="card">Waiting for the iPhone position</section>;
@@ -816,12 +925,13 @@ function Moves({ game, command, busy, dimensions }) {
         <div className="row">
           <h3>Board position</h3>
           <span className="badge">
-            {game.turn === "w" ? "White" : "Black"} to move
+            {game.outcome ? "Game over" : (game.turn === "w" ? "White" : "Black") + " to move"}
           </span>
         </div>
-        <p role="status">{game.status}</p>
+        <p role="status">{game.status}{game.inCheck && !game.outcome ? " · Check" : ""}</p>
+        {game.previous && <small>Previous game · {game.previous}</small>}
         <div className="moves">
-          {game.recent.join("  ") || "Standard start"}
+          {game.recent.join("  ") || (game.start ? "Standard start" : "No moves recorded")}
         </div>
         {game.options?.map((name) => (
           <button
@@ -833,6 +943,7 @@ function Moves({ game, command, busy, dimensions }) {
             {name}
           </button>
         ))}
+        {!game.outcome && !!game.legal?.length && <CorrectMove key={game.revision} game={game} command={command} />}
         <div className="move-tools">
           <button disabled={!game.ply} onClick={() => send("undo")}>
             Undo
@@ -901,6 +1012,7 @@ function Live({ status, frame, image, command, busy }) {
         <Feed
           {...{ frame, image, overlay, setOverlay, command, busy }}
           report={status.report}
+          sid={status.sid}
         />
         {page === "calibrate" ? (
           <fieldset className="card" disabled={busy}>

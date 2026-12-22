@@ -826,3 +826,60 @@ pre {
     grid-template-columns: 1fr;
   }
 }
+.review {
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 10px;
+}
+.review small {
+  margin-right: auto;
+}
+.review button span {
+  width: 30px;
+  height: 6px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, #18b2ff, #4bebbe, #ffd23e, #ff4c2c);
+}
+.review button[aria-pressed="false"] span {
+  background: var(--line);
+}
+.gradcam {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.5;
+}
+.gradcam img {
+  width: 512px;
+  height: 512px;
+  max-width: none;
+  transform-origin: 0 0;
+}
+
+.scan {
+  position: absolute;
+  height: 100%;
+  aspect-ratio: 1;
+  max-width: 100%;
+}
+.scan .activation {
+  opacity: 0.6;
+}
+.fusion,
+.glare {
+  display: block;
+  margin-top: 6px;
+  color: var(--green);
+}
+.glare {
+  color: #88510c;
+}
+.game summary {
+  cursor: pointer;
+  font-size: 13px;
+  margin-top: 12px;
+}
+.game select {
+  width: auto;
+  padding: 6px;
+}

@@ -11,6 +11,13 @@ struct Move {
     String(UnicodeScalar(97 + index % 8)!) + String(8 - index / 8)
   }
 
+  var squares: [Int] {
+    var indices = [from, to]
+    if let (a, b) = rook { indices += [a, b] }
+    if let removed { indices.append(removed) }
+    return indices
+  }
+
   var notation: String { Self.name(from) + Self.name(to) + promotion.lowercased() }
 }
 
@@ -66,6 +73,19 @@ struct Position {
     squares.indices.contains { squares[$0].hasPrefix(colour) && reaches($0, index) }
   }
 
+  var inCheck: Bool {
+    guard let king = squares.firstIndex(of: side + "K") else { return false }
+    return attacked(king, by: enemy)
+  }
+
+  var insufficient: Bool {
+    let material = squares.indices.filter { !squares[$0].isEmpty && squares[$0].last != "K" }
+    if material.isEmpty { return true }
+    if material.count == 1 && squares[material[0]].last == "N" { return true }
+    return material.allSatisfy { squares[$0].last == "B" }
+      && Set(material.map { ($0 / 8 + $0 % 8) % 2 }).count == 1
+  }
+
   var legal: [Move] {
     var moves = [Move]()
     for i in squares.indices where squares[i].hasPrefix(side) {
@@ -118,123 +138,508 @@ struct Game {
   private(set) var position = Position()
   private(set) var moves = [String]()
   private var legal = Position().legal
+  private(set) var outcome: String?
+  private var quiet = 0
+  private var repetitions = [String: Int]()
+  private var startSince: Double?
+  private var startCount = 0
+  private(set) var starting = false
+  private var violation: String?
+  private var violationSince = 0.0
+  private var violationCount = 0
+  private var proposal = ""
+  private var reviewing = false
+  private var needsReview = false
+  private var reviewMessage = ""
+  private var contradicted = false
+  private var blockedSince: Double?
+  private var localVotes = 0
+  private var occupancy = [Double]()
+  private var activity = [Int]()
+  private var verifiedStart = -Double.infinity
+  private var verifiedOccupancy = [Double]()
+
+  var resetDetected: Bool {
+    starting && !moves.isEmpty && position.squares.map(\.isEmpty) != Position().squares.map(\.isEmpty)
+  }
+  private var illegal: String? { violationCount >= 4 && last - violationSince >= 0.55 ? violation : nil }
+  private var key: String {
+    let passing = legal.contains { $0.removed != nil } ? position.passing : nil
+    return position.squares.joined(separator: ",") + position.side
+      + String(describing: position.rights.sorted()) + String(describing: passing)
+  }
   private(set) var revision = UUID().uuidString
-  private var baseline = [Double]()
-  private var tone = [Double]()
-  private var previous = [Double]()
+
+  private struct Reference {
+    var tone = 0.0
+    var readings = 0
+    var pattern = Data()
+    var stable = 0
+    var liftedAt = -Double.infinity
+    var steadyPattern = Data()
+    var steadySince = 0.0
+
+    mutating func refresh(_ current: Data, tone level: Double, at now: Double) {
+      if steadyPattern.isEmpty || Game.difference(current, steadyPattern) > 0.04 {
+        steadySince = now
+        steadyPattern = current
+      } else if now - steadySince >= 1.2 && now - liftedAt > 2.5 {
+        pattern = current
+        tone = level
+        steadyPattern = Data()
+      }
+    }
+    var ready: Bool { readings >= 2 }
+  }
+
+  private var references = Array(repeating: Reference(), count: 64)
   private var last = -Double.infinity
-  private var pending = [String]()
+  private var pending = [Move]()
+  private var lastShades = [Double]()
+  private var lastPatterns = [Data]()
+  private(set) var appearance = [Int]()
   private var since = 0.0
   private var votes = 0
+  private var missed = false
   private var status = "Show the starting position"
 
   init(moves: [String] = []) throws {
+    repetitions[key] = 1
     for name in moves { try play(name) }
   }
 
   mutating func play(_ name: String) throws {
-    guard let move = legal.first(where: { $0.notation == name }) else { throw BoardError.invalid }
+    guard outcome == nil, let move = legal.first(where: { $0.notation == name }) else { throw BoardError.invalid }
+    quiet = position.squares[move.from].last == "P" || !position.squares[move.to].isEmpty ? 0 : quiet + 1
     position = position.applying(move)
     moves.append(name)
     legal = position.legal
+    let current = key
+    repetitions[current, default: 0] += 1
+    if legal.isEmpty {
+      outcome = position.inCheck ? "Checkmate · " + (position.side == "w" ? "Black wins" : "White wins") : "Stalemate"
+    } else if position.insufficient {
+      outcome = "Draw · insufficient material"
+    } else if quiet >= 150 {
+      outcome = "Draw · 75 moves"
+    } else if repetitions[current, default: 0] >= 5 {
+      outcome = "Draw · fivefold repetition"
+    }
+    resetObservations()
     revision = UUID().uuidString
-    pause("Checking position")
-    baseline = []
+    if confirmed && pending.contains(where: { $0.notation == name }) {
+      for square in move.squares {
+        references[square] = Reference(tone: lastShades[square], readings: 2, pattern: lastPatterns[square])
+      }
+      for i in references.indices { references[i].liftedAt = -.infinity }
+      clearCandidate()
+      status = "Tracking"
+    } else {
+      references = Array(repeating: Reference(), count: 64)
+      pause("Checking position")
+    }
+  }
+
+  var uncertain: Bool {
+    !pending.isEmpty || status == "Waiting for a legal move" || status == "Waiting for capture evidence"
+  }
+
+  private var confirmed: Bool { votes >= 3 && last - since >= 0.12 && !missed }
+
+  private mutating func resetObservations() {
+    blockedSince = nil
+    startSince = nil
+    startCount = 0
+    starting = false
+    verifiedStart = -.infinity
+    violation = nil
+    violationCount = 0
+  }
+
+  private mutating func clearCandidate() {
+    proposal = ""
+    localVotes = 0
+    needsReview = false
+    reviewMessage = ""
+    contradicted = false
+    votes = 0
+    pending = []
+    missed = false
   }
 
   mutating func pause(_ reason: String) {
+    resetObservations()
     status = reason
-    votes = 0
-    pending = []
-    previous = []
+    clearCandidate()
     last = -.infinity
+    for i in references.indices { references[i].liftedAt = -.infinity }
+  }
+
+  mutating func unavailable(_ reason: String, at now: Double) {
+    if now - last > 0.85 || now < last { clearCandidate(); resetObservations() }
+    status = reason
   }
 
   var report: [String: Any] {
-    [
+    let request = reviewing && needsReview && !missed && votes > 0
+    let options = confirmed && (pending.count > 1 || needsReview && (reviewing || !reviewMessage.isEmpty))
+    var result: [String: Any] = [
       "squares": position.squares, "turn": position.side, "ply": moves.count,
       "recent": Array(moves.suffix(8)), "legal": legal.map(\.notation), "revision": revision,
-      "options": votes >= 3 && pending.count > 1 ? pending : [],
-      "status": legal.isEmpty ? "No legal moves" : status,
+      "options": options ? pending.map(\.notation) : [],
+      "status": outcome ?? illegal ?? (starting ? "Starting position detected" : status),
+      "start": starting, "inCheck": position.inCheck,
     ]
+    if let blockedSince, last - blockedSince >= 1.5, outcome == nil, illegal == nil {
+      result["resolve"] = true
+      result["status"] = "Unclear move · confirm or correct"
+    }
+    if let outcome { result["outcome"] = outcome }
+    if let illegal { result["illegal"] = illegal }
+    if request {
+      result["proposal"] = proposal
+      result["reviewMoves"] = pending.map(\.notation)
+      result["reviewReady"] = confirmed
+    }
+    if !reviewMessage.isEmpty { result["review"] = reviewMessage }
+    return result
   }
 
-  mutating func read(_ p: [Double], shades: [Double], at now: Double) -> String? {
-    guard p.count == 64, shades.count == 64, p.allSatisfy({ (0...1).contains($0) }),
-      shades.allSatisfy({ $0.isFinite })
+  mutating func review(_ id: String, move: String?, at now: Double, conflict: Bool = false) throws -> String? {
+    guard reviewing, needsReview, confirmed, !id.isEmpty, id == proposal, reviewMessage.isEmpty || move != nil,
+      now >= last && now - last < 0.85 else { throw BoardError.stale }
+    if let move {
+      guard pending.contains(where: { $0.notation == move }) else { throw BoardError.invalid }
+      return move
+    }
+    contradicted = conflict
+    reviewMessage = "Vision inconclusive · choose a move"
+    return nil
+  }
+
+  func alternatives(to name: String) -> [String] {
+    guard let selected = legal.first(where: { $0.notation == name }), selected.squares.count == 2,
+      selected.promotion.isEmpty, position.squares[selected.to].isEmpty,
+      position.squares[selected.from].last != "K" else { return [] }
+    return legal.filter {
+      $0.from == selected.from && $0.to != selected.to && $0.squares.count == 2
+        && $0.promotion.isEmpty && position.squares[$0.to].isEmpty
+    }.map(\.notation)
+  }
+
+  func replacingLast(_ move: String, at now: Double, frame: Double) throws -> Game {
+    guard reviewing, pending.isEmpty, outcome == nil, let old = moves.last,
+      frame <= now, now - frame < 1.8, now >= last && now - last < 0.6
+    else { throw BoardError.stale }
+    var previous = try Game(moves: Array(moves.dropLast()))
+    guard previous.alternatives(to: old).contains(move),
+      let original = previous.legal.first(where: { $0.notation == old }),
+      let change = previous.legal.first(where: { $0.notation == move }),
+      occupancy[original.from] < 0.4, occupancy[original.to] < 0.4,
+      occupancy[change.to] != 0.5, occupancy[change.to] > 0.6 || activity[change.to] >= 18
+    else { throw BoardError.invalid }
+    try previous.play(move)
+    return previous
+  }
+
+  mutating func verifyBoard(_ move: String?, at now: Double, frame: Double) throws {
+    guard reviewing, pending.isEmpty, occupancy.count == 64,
+      frame <= now, now - frame < 1.8, now >= last && now - last < 0.6
+    else { throw BoardError.stale }
+    if let move {
+      guard outcome == nil, illegal == nil, let change = legal.first(where: { $0.notation == move }),
+        change.removed == nil, change.rook == nil, change.promotion.isEmpty,
+        occupancy[change.from] != 0.5, occupancy[change.to] != 0.5,
+        occupancy[change.from] < 0.4 || (position.side == "b" && activity[change.from] > 0
+          && activity[change.from] < 32 && activity[change.to] > 50 && occupancy[change.to] > 0.55),
+        occupancy[change.to] > 0.6 || activity[change.to] >= 18
+      else { throw BoardError.invalid }
+      try play(move)
+    } else {
+      guard occupancy.allSatisfy({ $0 != 0.5 }),
+        occupancy.indices.filter({ ($0 < 16 || $0 >= 48) == (occupancy[$0] > 0.5) }).count >= 54
+      else { throw BoardError.invalid }
+      verifiedStart = frame
+      verifiedOccupancy = occupancy
+    }
+  }
+
+  private mutating func checkStart(_ p: [Double], at now: Double, patterns: [Data], obscured: [Int]) {
+    var home = 0
+    var centre = 0
+    var possible = true
+    for i in p.indices {
+      if p[i] == 0.5 {
+        if obscured.count <= 2 && obscured.contains(i) && (16..<48).contains(i)
+          && position.squares[i].isEmpty { continue }
+        possible = false
+        break
+      }
+      let occupied = i < 16 || i >= 48
+      let texture = activity[i]
+      if occupied {
+        if p[i] > 0.7 || texture > 44 { home += 1 }
+        else if position.squares[i].isEmpty { possible = false }
+      } else {
+        if p[i] < 0.3 || texture < 32 && !patterns[i].isEmpty { centre += 1 }
+        if p[i] > 0.8 && (texture >= 40 || patterns[i].isEmpty)
+          || texture > 90 || !position.squares[i].isEmpty && p[i] > 0.45
+        { possible = false }
+      }
+    }
+    let verified = reviewing && verifiedOccupancy.count == 64 && now - verifiedStart < 3 && !p.contains(0.5)
+      && p.indices.allSatisfy({ abs(p[$0] - verifiedOccupancy[$0]) < 0.7 })
+    guard verified || possible && home >= 30 && centre >= 29 else {
+      startSince = nil
+      startCount = 0
+      starting = false
+      return
+    }
+    if startSince == nil { startSince = now }
+    startCount += 1
+    starting = verified || startCount >= 5 && now - (startSince ?? now) >= (moves.isEmpty ? 0.6 : 2.5)
+  }
+
+  private mutating func checkPlacement(_ changed: [Int], at now: Double) {
+    let sources = changed.filter { !position.squares[$0].isEmpty }
+    let targets = changed.filter { position.squares[$0].isEmpty }
+    guard sources.count == 1, targets.count == 1,
+      !legal.contains(where: { $0.from == sources[0] && $0.to == targets[0] })
+    else {
+      violation = nil
+      violationCount = 0
+      return
+    }
+    let text = (position.squares[sources[0]].hasPrefix(position.side) ? "Illegal move" : "Wrong turn")
+      + " · " + Move.name(sources[0]) + " → " + Move.name(targets[0])
+    if violation != text {
+      violation = text
+      violationSince = now
+      violationCount = 0
+    }
+    violationCount += 1
+  }
+
+  private static func difference(_ a: Data, _ b: Data, shift: Double = 0) -> Double {
+    guard !a.isEmpty, a.count == b.count else { return 0 }
+    var total = 0.0
+    for i in a.indices {
+      total += abs((Double(a[i]) - Double(b[i])) / 255 - shift)
+    }
+    return total / Double(a.count)
+  }
+
+  static func contrast(_ pattern: Data) -> Int {
+    let levels = pattern.sorted()
+    guard levels.count == 36 else { return 0 }
+    return Int(levels[32]) - Int(levels[3])
+  }
+
+  mutating func read(
+    _ p: [Double], shades: [Double], at now: Double,
+    patterns: [Data] = Array(repeating: Data(), count: 64), reviewer: Bool = false,
+    obscured: [Int] = []
+  ) -> String? {
+    guard p.count == 64, shades.count == 64, patterns.count == 64, now.isFinite,
+      p.allSatisfy({ (0...1).contains($0) }), shades.allSatisfy({ $0.isFinite })
     else {
       pause("Occupancy unavailable")
       return nil
     }
-    if now - last > 0.85 || now <= last { pause("Stabilising") }
+    guard now > last else { return nil }
+    if now - last > 0.85 {
+      clearCandidate()
+      resetObservations()
+      for i in references.indices { references[i].steadyPattern = Data() }
+    }
     last = now
-    let old = previous
-    previous = shades
-    guard !old.isEmpty, p.indices.filter({ abs(old[$0] - shades[$0]) > 0.10 }).count <= 2 else {
-      votes = 0
-      pending = []
-      status = "Waiting for a clear board"
-      return nil
+    reviewing = reviewer
+    occupancy = p
+    activity = patterns.map(Self.contrast)
+    checkStart(p, at: now, patterns: patterns, obscured: obscured)
+    if outcome != nil || resetDetected { return nil }
+
+    defer {
+      if uncertain || status == "Multiple pieces moving" {
+        if blockedSince == nil { blockedSince = now }
+      } else {
+        blockedSince = nil
+      }
     }
     let board = position.squares
-    let wrong = p.indices.filter { board[$0].isEmpty ? p[$0] > 0.75 : p[$0] < 0.25 }
-    guard wrong.count <= 5, p.filter({ $0 > 0.25 && $0 < 0.75 }).count <= 8 else {
-      pause("Check board visibility")
-      return nil
+    let matches = p.indices.filter { board[$0].isEmpty ? p[$0] < 0.2 : p[$0] > 0.8 }
+    let offsets = matches.filter { references[$0].ready }.map {
+      shades[$0] - references[$0].tone
+    }.sorted()
+    let shift = offsets.isEmpty ? 0 : offsets[offsets.count / 2]
+    let differences = p.indices.map {
+      Self.difference(patterns[$0], references[$0].pattern, shift: shift)
     }
-    if baseline.isEmpty {
-      guard wrong.count <= 2 else {
-        pause("Check position")
+    appearance = differences.map { Int(($0 * 100).rounded()) }
+    for i in p.indices where !references[i].ready && !patterns[i].isEmpty && p[i] != 0.5 {
+      if references[i].pattern.isEmpty || differences[i] > 0.04 {
+        references[i].stable = 0
+      }
+      references[i].stable += 1
+      references[i].pattern = patterns[i]
+      references[i].tone = shades[i]
+      if references[i].stable >= 5 { references[i].readings = 2 }
+    }
+    for i in p.indices {
+      guard matches.contains(i) else {
+        references[i].steadyPattern = Data()
+        continue
+      }
+      if !references[i].ready {
+        references[i].tone = shades[i]
+        references[i].pattern = patterns[i]
+        references[i].readings += 1
+      } else if !patterns[i].isEmpty && differences[i] < 0.065
+        && !pending.contains(where: { $0.squares.contains(i) }) {
+        references[i].refresh(patterns[i], tone: shades[i], at: now)
+      } else {
+        references[i].steadyPattern = Data()
+      }
+    }
+
+    for i in p.indices where references[i].ready && board[i].hasPrefix(position.side) {
+      if p[i] < 0.2 && differences[i] > 0.08 {
+        references[i].liftedAt = now
+      } else if differences[i] < 0.04 {
+        references[i].liftedAt = -.infinity
+      }
+    }
+    let disturbed = p.indices.filter { i in
+      guard references[i].ready else { return false }
+      let flipped = board[i].isEmpty ? p[i] > 0.8 : p[i] < 0.2
+      return flipped && (patterns[i].isEmpty || differences[i] > 0.065)
+    }
+    checkPlacement(disturbed, at: now)
+    var capture = false
+    var candidates = legal.filter { move in
+      let involved = move.squares
+      let source = differences[move.from]
+      let target = differences[move.to]
+      let vacated = p[move.from] < 0.2
+      let filled = p[move.to] > 0.8
+      let minimum = vacated && filled && max(source, target) > 0.15 ? 0.04 : 0.055
+      guard involved.allSatisfy({
+        references[$0].ready && p[$0] != 0.5 && (patterns[$0].isEmpty || differences[$0] >= minimum)
+      }) else { return false }
+      if !vacated || !filled {
+        let lifted = now - references[move.from].liftedAt < 2.5
+        let arrival = lifted && p[move.to] > 0.9 && source > 0.065 && target > 0.16
+        let strongChange = (vacated || filled) && source > 0.12 && target > 0.12
+        if board[move.to].isEmpty {
+          guard move.rook == nil, move.removed == nil else { return false }
+          if p[move.to] > 0.55 {
+            guard arrival || strongChange else { return false }
+          } else {
+            let contrast = Self.contrast(patterns[move.to])
+            let previous = Self.contrast(references[move.to].pattern)
+            guard vacated, target > 0.16, contrast >= 80, contrast - previous >= 45 else {
+              return false
+            }
+          }
+        } else {
+          guard vacated, target > 0.16, Self.contrast(patterns[move.to]) >= 40 else {
+            return false
+          }
+        }
+      }
+      for square in involved {
+        let nearby = p.indices.filter { other in
+          !involved.contains(other) && abs(other % 8 - square % 8) <= 1
+            && abs(other / 8 - square / 8) <= 1
+        }
+        if nearby.filter({ differences[$0] > 0.12 }).count >= 2
+          || nearby.filter({ disturbed.contains($0) }).count >= 2
+        { return false }
+      }
+      if let (from, to) = move.rook { return p[from] < 0.2 && p[to] > 0.8 }
+      if let victim = move.removed { return p[victim] < 0.2 }
+      if board[move.to].isEmpty { return true }
+      capture = true
+      let delta = shades[move.to] - references[move.to].tone - shift
+      let change = position.side == "w" ? delta : -delta
+      let textured = vacated && source >= 0.05 && target >= 0.16 && activity[move.to] >= 95
+      return change > 0.15 || (reviewing && textured && change >= 0.09)
+    }
+
+    for castle in legal where castle.rook != nil {
+      guard let (from, to) = castle.rook,
+        p[castle.from] <= 0.8 && (p[from] <= 0.8 || p[castle.to] > 0.8)
+      else { continue }
+      candidates.removeAll {
+        $0.rook == nil && ($0.from == from || $0.from == castle.from)
+          && ($0.to == to || $0.to == castle.to)
+      }
+    }
+    guard let first = candidates.first else {
+      if !pending.isEmpty && !missed && pending.allSatisfy({ move in
+        move.squares.contains { (0.2...0.8).contains(p[$0]) }
+          && p[move.from] <= 0.8 && p[move.to] >= 0.2
+      }) {
+        missed = true
         return nil
       }
-      votes += 1
-      if votes >= 3 {
-        baseline = p
-        tone = shades
-        votes = 0
-        status = "Tracking"
+      clearCandidate()
+      if capture {
+        status = "Waiting for capture evidence"
+      } else if legal.contains(where: { disturbed.contains($0.from) }) {
+        status = "Waiting for a legal move"
+      } else {
+        status = legal.contains { $0.squares.allSatisfy { references[$0].ready } }
+          ? "Tracking" : "Checking position"
       }
       return nil
     }
-    let changes = Set(p.indices.filter { abs(p[$0] - baseline[$0]) > 0.62 })
-    if changes.isEmpty {
-      pending = []
-      votes = 0
-      status = "Tracking"
-      for i in p.indices where abs(shades[i] - tone[i]) < 0.08 {
-        tone[i] += 0.08 * (shades[i] - tone[i])
-      }
+    guard candidates.allSatisfy({ $0.from == first.from }) else {
+      clearCandidate()
+      status = "Multiple pieces moving"
       return nil
     }
-    let shift = p.indices.map { shades[$0] - tone[$0] }.sorted()[32]
-    let candidates = legal.filter { move in
-      guard changes.contains(move.from), p[move.from] < 0.2, p[move.to] > 0.8 else { return false }
-      var expected: Set<Int> = [move.from]
-      if board[move.to].isEmpty { expected.insert(move.to) }
-      if let (a, b) = move.rook { expected.formUnion([a, b]) }
-      if let taken = move.removed { expected.insert(taken) }
-      return expected == changes
-    }
-    let supported = candidates.filter { move in
-      guard !board[move.to].isEmpty else { return true }
-      let delta = (shades[move.to] - tone[move.to] - shift) * (position.side == "w" ? 1 : -1)
-      return delta > 0.15 && baseline[move.to] > 0.8
-    }
-    let names = supported.map(\.notation)
-    guard !names.isEmpty else {
-      pending = []
-      votes = 0
-      status = candidates.isEmpty ? "Waiting for a legal move" : "Waiting for capture evidence"
-      return nil
-    }
-    if names != pending {
+    let names = candidates.map(\.notation)
+    if names != pending.map(\.notation)
+      || candidates.contains(where: { move in
+        move.squares.contains {
+          abs(shades[$0] - lastShades[$0]) > 0.10
+            || Self.difference(patterns[$0], lastPatterns[$0]) > 0.065
+        }
+      })
+    {
       since = now
       votes = 0
-      pending = names
+      localVotes = 0
+      pending = candidates
+      proposal = UUID().uuidString
+      reviewMessage = ""
+      contradicted = false
+      needsReview = names.count > 1 || p[first.from] >= 0.2 || p[first.to] <= 0.8
+        || !board[first.to].isEmpty
+        || position.side == "b" && (first.to / 8 + first.to % 8) % 2 == 1
     }
+    lastPatterns = patterns
+    lastShades = shades
     votes += 1
+    missed = false
     status = names.count > 1 ? "Choose move" : "Confirming " + names[0]
-    guard names.count == 1, votes >= 3, now - since >= 0.32 else { return nil }
+    if reviewing && (p[first.from] >= 0.2 || p[first.to] <= 0.8) { needsReview = true }
+    if confirmed && needsReview && (reviewing || !reviewMessage.isEmpty) {
+      let delta = shades[first.to] - references[first.to].tone - shift
+      let strongCapture = !board[first.to].isEmpty && activity[first.to] >= 105
+        && differences[first.to] >= 0.17 && (position.side == "w" ? delta : -delta) >= 0.12
+      let strongArrival = board[first.to].isEmpty && p[first.to] > 0.9 && differences[first.to] > 0.12
+      let clear = names.count == 1 && p[first.from] < 0.12 && differences[first.from] >= 0.05
+        && (strongCapture || strongArrival) && differences.filter { $0 > 0.12 }.count <= 5
+      localVotes = clear ? localVotes + 1 : 0
+      if now - since >= 1.5 && localVotes >= 4 && !contradicted {
+        return names[0]
+      }
+      status = reviewMessage.isEmpty ? "Checking with vision server" : reviewMessage
+      return nil
+    }
+    guard names.count == 1, confirmed else { return nil }
     return names[0]
   }
 }

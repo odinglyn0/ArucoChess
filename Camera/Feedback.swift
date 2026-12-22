@@ -1,7 +1,7 @@
 import AVFoundation
 
 enum Cue {
-  case beep, buzz, chirp, ready, whoop
+  case beep, buzz, chirp, ready, whoop, ching
 }
 
 struct DropChirp {
@@ -68,6 +68,7 @@ final class MediaFeedback {
   private let status = AVAudioPlayerNode()
   private lazy var chirp = tone(.chirp)
   private lazy var ready = tone(.ready)
+  private lazy var ching = tone(.ching)
   private lazy var whoop = tone(.whoop)
   private var quietUntil = 0.0
   private let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
@@ -89,6 +90,7 @@ final class MediaFeedback {
     case .buzz: duration = 0.32
     case .chirp: duration = 0.105
     case .ready: duration = 1.16
+    case .ching: duration = 0.38
     case .whoop: duration = 0.59
     }
     let notes = [(0.0, 369.99), (0.135, 554.37), (0.27, 739.99), (0.45, 932.33), (0.67, 1108.73)]
@@ -105,6 +107,8 @@ final class MediaFeedback {
       case .beep: signal = 0.98 * sin(phase * 1760)
       case .buzz: signal = 0.72 * tanh(3 * sin(phase * 195)) * (0.75 + 0.25 * sin(phase * 32))
       case .chirp: signal = 0.96 * sin(phase * (3250 - 8800 * t))
+      case .ching:
+        signal = exp(-10 * t) * (0.65 * sin(phase * 2093) + 0.32 * sin(phase * 3136))
       case .whoop:
         let u = t < 0.33 ? t : t - 0.33
         let gain = max(0, min(1, u / 0.02, (0.26 - u) / 0.055))
@@ -139,13 +143,14 @@ final class MediaFeedback {
       active = true
       try engine.start()
     }
-    let voice = cue == .ready || cue == .chirp || cue == .whoop ? status : player
+    let voice = cue == .ready || cue == .chirp || cue == .whoop || cue == .ching ? status : player
     let buffer: AVAudioPCMBuffer
     switch cue {
     case .beep: buffer = beep
     case .buzz: buffer = buzz
     case .ready: buffer = ready
     case .chirp: buffer = chirp
+    case .ching: buffer = ching
     case .whoop: buffer = whoop
     }
     voice.volume = 1

@@ -1,0 +1,339 @@
+import XCTest
+
+@testable import ArucoChess
+
+final class MoveTrackingTests: XCTestCase {
+  private struct Camera {
+    var game: Game
+    var p: [Double]
+    var shades = Array(repeating: 0.5, count: 64)
+    var patterns = Array(repeating: Data(), count: 64)
+    var now = 0.0
+    var reviewer = false
+
+    init(_ moves: [String] = []) throws {
+      game = try Game(moves: moves)
+      p = game.position.squares.map { $0.isEmpty ? 0.01 : 0.99 }
+    }
+
+    mutating func read(after delay: Double = 0.08) -> String? {
+      now += delay
+      return game.read(p, shades: shades, at: now, patterns: patterns, reviewer: reviewer)
+    }
+
+    mutating func prime() {
+      XCTAssertNil(read())
+      XCTAssertNil(read())
+    }
+
+    mutating func confirm(_ move: String) throws {
+      XCTAssertNil(read())
+      XCTAssertNil(read())
+      let detected = try XCTUnwrap(read())
+      XCTAssertEqual(detected, move)
+      try game.play(detected)
+    }
+  }
+
+  func testLocalEvidenceDuringOcclusionAndImmediateReply() throws {
+    var camera = try Camera()
+    for i in 0..<24 where i != 12 { camera.p[i] = 0.5 }
+    camera.prime()
+    camera.p[52] = 0.01
+    camera.p[36] = 0.99
+    for i in 0..<8 { camera.p[i] = 0.01 }
+    for i in 24..<28 { camera.shades[i] = 0.9 }
+    XCTAssertNil(camera.read())
+    for i in 24..<28 { camera.shades[i] = 0.1 }
+    XCTAssertNil(camera.read())
+    camera.p[12] = 0.01
+    camera.p[28] = 0.99
+    XCTAssertEqual(camera.read(), "e2e4")
+    try camera.game.play("e2e4")
+    try camera.confirm("e7e5")
+    XCTAssertEqual(camera.game.moves, ["e2e4", "e7e5"])
+  }
+
+  func testFlickeringPredictionsAndHandOverSeveralSquares() throws {
+    var camera = try Camera(["e2e4"])
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[8] = 0.02
+    camera.p[24] = 0.97
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    for i in [8, 24, 25, 32] { camera.patterns[i] = Data(repeating: 175, count: 36) }
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    for i in [25, 32] { camera.patterns[i] = Data(repeating: 100, count: 36) }
+    try camera.confirm("a7a5")
+  }
+
+  func testKnightLeavesSquareThatModelStillCallsOccupied() throws {
+    var camera = try Camera(["e2e4", "e7e5"])
+    camera.patterns = Array(repeating: Data(repeating: 90, count: 36), count: 64)
+    camera.patterns[62] = Data(repeating: 220, count: 36)
+    camera.prime()
+    camera.p[45] = 0.97
+    camera.patterns[45] = Data(repeating: 220, count: 36)
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.patterns[62] = Data(repeating: 90, count: 36)
+    try camera.confirm("g1f3")
+  }
+
+  func testPawnLiftThenGlareAndTwoCaptures() throws {
+    var camera = try Camera(["e2e4", "e7e5", "g1f3", "b8c6"])
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[51] = 0.03
+    camera.patterns[51] = Data(repeating: 175, count: 36)
+    XCTAssertNil(camera.read())
+    camera.p[51] = 0.74
+    camera.patterns[51] = Data(repeating: 125, count: 36)
+    camera.p[35] = 0.98
+    camera.patterns[35] = Data(repeating: 175, count: 36)
+    camera.shades[35] = 0.79
+    try camera.confirm("d2d4")
+    camera.p[28] = 0.03
+    camera.patterns[28] = Data(repeating: 117, count: 36)
+    camera.patterns[35] = Data(repeating: 94, count: 36)
+    camera.shades[35] = 0.36
+    try camera.confirm("e5d4")
+    camera.p[45] = 0.03
+    camera.patterns[45] = Data(repeating: 145, count: 36)
+    camera.patterns[35] = Data(repeating: 195, count: 36)
+    camera.shades[35] = 0.77
+    try camera.confirm("f3d4")
+  }
+
+  func testLiftExpiresOrCancelsWhenPieceReturns() throws {
+    for returned in [true, false] {
+      var camera = try Camera()
+      camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+      camera.prime()
+      camera.p[51] = 0.03
+      camera.patterns[51] = Data(repeating: 175, count: 36)
+      XCTAssertNil(camera.read())
+      camera.p[51] = 0.95
+      if returned {
+        camera.patterns[51] = Data(repeating: 100, count: 36)
+        XCTAssertNil(camera.read())
+      } else {
+        camera.now += 3
+      }
+      camera.patterns[51] = Data(repeating: 125, count: 36)
+      camera.p[35] = 0.98
+      camera.patterns[35] = Data(repeating: 175, count: 36)
+      for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    }
+  }
+
+  func testOneUncertainSampleAndBriefLossOfLock() throws {
+    var camera = try Camera()
+    camera.prime()
+    camera.p[52] = 0.01
+    camera.p[36] = 0.99
+    XCTAssertNil(camera.read())
+    camera.game.unavailable("Hold steady", at: camera.now + 0.02)
+    camera.p[36] = 0.5
+    XCTAssertNil(camera.read())
+    camera.p[36] = 0.99
+    XCTAssertNil(camera.read())
+    XCTAssertEqual(camera.read(), "e2e4")
+  }
+
+  func testContradictionAndLongGapInvalidateVotes() throws {
+    var camera = try Camera()
+    camera.prime()
+    camera.p[52] = 0.01
+    camera.p[36] = 0.99
+    camera.prime()
+    camera.p[36] = 0.01
+    XCTAssertNil(camera.read())
+    camera.p[36] = 0.99
+    camera.prime()
+    XCTAssertNil(camera.read(after: 1.1))
+    XCTAssertNil(camera.read(after: 0))
+    XCTAssertNil(camera.read())
+    XCTAssertEqual(camera.read(), "e2e4")
+  }
+
+  func testNoGuessFromLiftUnseenTargetOrCompetingMoves() throws {
+    var camera = try Camera()
+    camera.p[36] = 0.5
+    camera.prime()
+    camera.p[52] = 0.01
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.p[36] = 0.99
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.p[36] = 0.01
+    camera.prime()
+    camera.p[36] = 0.99
+    camera.p[51] = 0.01
+    camera.p[35] = 0.99
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.p[51] = 0.99
+    camera.p[35] = 0.01
+    try camera.confirm("e2e4")
+  }
+
+  func testCastlingRequiresBothPieces() throws {
+    var camera = try Camera(["e2e4", "e7e5", "g1f3", "g8f6", "f1e2", "f8e7"])
+    camera.prime()
+    camera.p[60] = 0.01
+    camera.p[62] = 0.99
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.p[63] = 0.01
+    camera.p[61] = 0.99
+    try camera.confirm("e1g1")
+  }
+
+  func testEnPassantRequiresRemoval() throws {
+    var camera = try Camera(["e2e4", "a7a5", "e4e5", "f7f5"])
+    camera.prime()
+    camera.p[28] = 0.01
+    camera.p[21] = 0.99
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.p[29] = 0.01
+    try camera.confirm("e5f6")
+  }
+
+  func testCaptureNeedsLocalToneChangeBeyondExposureShift() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.prime()
+    camera.p[36] = 0.01
+    camera.shades = Array(repeating: 0.7, count: 64)
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.shades[27] = 0.95
+    try camera.confirm("e4d5")
+  }
+
+  func testStartResetAndRepetition() throws {
+    var camera = try Camera(["e2e4", "e7e5"])
+    camera.p = Position().squares.map { $0.isEmpty ? 0.01 : 0.99 }
+    for _ in 0..<8 { _ = camera.read(after: 0.25) }
+    XCTAssertFalse(camera.game.resetDetected)
+    for _ in 0..<6 { _ = camera.read(after: 0.25) }
+    XCTAssertTrue(camera.game.resetDetected)
+    camera.p[36] = 0.99
+    _ = camera.read()
+    XCTAssertFalse(camera.game.resetDetected)
+
+    let cycle = ["g1f3", "g8f6", "f3g1", "f6g8"]
+    var repeated = try Camera(cycle)
+    for _ in 0..<18 { _ = repeated.read(after: 0.2) }
+    XCTAssertFalse(repeated.game.resetDetected)
+    let draw = try Game(moves: Array(repeating: cycle, count: 4).flatMap { $0 })
+    XCTAssertEqual(draw.outcome, "Draw · fivefold repetition")
+  }
+
+  func testMateAndReturnToStart() throws {
+    var camera = try Camera(["f2f3", "e7e5", "g2g4", "d8h4"])
+    XCTAssertEqual(camera.game.outcome, "Checkmate · Black wins")
+    XCTAssertThrowsError(try camera.game.play("a2a3"))
+    camera.p = Position().squares.map { $0.isEmpty ? 0.01 : 0.99 }
+    for _ in 0..<16 { XCTAssertNil(camera.read(after: 0.2)) }
+    XCTAssertTrue(camera.game.resetDetected)
+  }
+
+  func testIllegalAndWrongTurnClearOnRestoration() throws {
+    for (from, to, warning) in [(52, 28, "Illegal move"), (12, 28, "Wrong turn")] {
+      var camera = try Camera()
+      camera.prime()
+      camera.p[from] = 0.01
+      camera.p[to] = 0.99
+      for _ in 0..<3 { XCTAssertNil(camera.read()) }
+      XCTAssertNil(camera.game.report["illegal"])
+      for _ in 0..<8 { XCTAssertNil(camera.read()) }
+      XCTAssertEqual((camera.game.report["illegal"] as? String)?.hasPrefix(warning), true)
+      camera.p[from] = 0.99
+      camera.p[to] = 0.01
+      XCTAssertNil(camera.read())
+      XCTAssertNil(camera.game.report["illegal"])
+      XCTAssertTrue(camera.game.moves.isEmpty)
+    }
+  }
+
+  func testGlareDoesNotSuppressUnrelatedStartEvidence() throws {
+    for index in [16, 52] {
+      var camera = try Camera()
+      camera.p[index] = 0.5
+      for frame in 1...12 {
+        _ = camera.game.read(camera.p, shades: camera.shades, at: Double(frame) * 0.1, obscured: [index])
+      }
+      XCTAssertEqual(camera.game.report["start"] as? Bool, index == 16)
+    }
+  }
+
+  func testBorderlineCaptureSurvivesFlickerAndReviewerTimeout() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[36] = 0.02
+    camera.p[27] = 0.03
+    camera.patterns[36] = Data(repeating: 120, count: 36)
+    camera.patterns[27] = Data(Array(repeating: UInt8(40), count: 18) + Array(repeating: UInt8(210), count: 18))
+    var detected: String?
+    for i in 0..<12 {
+      camera.shades[27] = i.isMultiple(of: 2) ? 0.64 : 0.66
+      detected = camera.read(after: 0.17)
+      if detected != nil { break }
+    }
+    XCTAssertEqual(detected, "e4d5")
+  }
+
+  func testWeakCaptureOffersCorrectionWhileStillListening() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.prime()
+    camera.p[36] = 0.01
+    camera.shades[27] = 0.85
+    for _ in 0..<14 { XCTAssertNil(camera.read(after: 0.16)) }
+    XCTAssertEqual(camera.game.report["resolve"] as? Bool, true)
+    let id = try XCTUnwrap(camera.game.report["proposal"] as? String)
+    XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
+  }
+
+  func testReviewRequiresCurrentCandidateAndFreshEvidence() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.prime()
+    camera.p[36] = 0.01
+    camera.shades[27] = 0.85
+    for _ in 0..<3 { XCTAssertNil(camera.read()) }
+    let id = try XCTUnwrap(camera.game.report["proposal"] as? String)
+    XCTAssertThrowsError(try camera.game.review("old", move: "e4d5", at: camera.now))
+    XCTAssertThrowsError(try camera.game.review(id, move: "e4e5", at: camera.now))
+    XCTAssertThrowsError(try camera.game.review(id, move: "e4d5", at: camera.now + 1))
+    XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
+    XCTAssertNil(try camera.game.review(id, move: nil, at: camera.now))
+    XCTAssertEqual(camera.game.report["proposal"] as? String, id)
+    XCTAssertThrowsError(try camera.game.review(id, move: nil, at: camera.now))
+    XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
+  }
+
+  func testCaptureReferenceSurvivesDelayedReview() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[36] = 0.01
+    camera.shades[27] = 0.85
+    for i in [36, 27] { camera.patterns[i] = Data(repeating: 190, count: 36) }
+    for _ in 0..<18 { XCTAssertNil(camera.read(after: 0.2)) }
+    let id = try XCTUnwrap(camera.game.report["proposal"] as? String)
+    XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
+  }
+
+  func testIndependentReviewChecksVisibleEndpointsAndAge() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.prime()
+    XCTAssertThrowsError(try camera.game.verifyBoard("e4d5", at: camera.now, frame: camera.now))
+    camera.p[36] = 0.01
+    for _ in 0..<12 { _ = camera.read(after: 0.2) }
+    XCTAssertThrowsError(try camera.game.verifyBoard("e4d5", at: camera.now, frame: 0))
+    XCTAssertThrowsError(try camera.game.verifyBoard("e4e6", at: camera.now, frame: camera.now))
+    try camera.game.verifyBoard("e4d5", at: camera.now, frame: camera.now)
+    XCTAssertEqual(camera.game.moves.last, "e4d5")
+  }
+}
