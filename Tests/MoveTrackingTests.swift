@@ -9,6 +9,7 @@ final class MoveTrackingTests: XCTestCase {
     var shades = Array(repeating: 0.5, count: 64)
     var patterns = Array(repeating: Data(), count: 64)
     var now = 0.0
+    var reviewer = false
 
     init(_ moves: [String] = []) throws {
       game = try Game(moves: moves)
@@ -17,7 +18,7 @@ final class MoveTrackingTests: XCTestCase {
 
     mutating func read(after delay: Double = 0.08) -> String? {
       now += delay
-      return game.read(p, shades: shades, at: now, patterns: patterns)
+      return game.read(p, shades: shades, at: now, patterns: patterns, reviewer: reviewer)
     }
 
     mutating func prime() {
@@ -203,5 +204,68 @@ final class MoveTrackingTests: XCTestCase {
     for _ in 0..<4 { XCTAssertNil(camera.read()) }
     camera.shades[27] = 0.95
     try camera.confirm("e4d5")
+  }
+
+  func testStartResetAndRepetition() throws {
+    var camera = try Camera(["e2e4", "e7e5"])
+    camera.p = Position().squares.map { $0.isEmpty ? 0.01 : 0.99 }
+    for _ in 0..<8 { _ = camera.read(after: 0.25) }
+    XCTAssertFalse(camera.game.resetDetected)
+    for _ in 0..<6 { _ = camera.read(after: 0.25) }
+    XCTAssertTrue(camera.game.resetDetected)
+    camera.p[36] = 0.99
+    _ = camera.read()
+    XCTAssertFalse(camera.game.resetDetected)
+
+    let cycle = ["g1f3", "g8f6", "f3g1", "f6g8"]
+    var repeated = try Camera(cycle)
+    for _ in 0..<18 { _ = repeated.read(after: 0.2) }
+    XCTAssertFalse(repeated.game.resetDetected)
+    let draw = try Game(moves: Array(repeating: cycle, count: 4).flatMap { $0 })
+    XCTAssertEqual(draw.outcome, "Draw · fivefold repetition")
+  }
+
+  func testMateAndReturnToStart() throws {
+    var camera = try Camera(["f2f3", "e7e5", "g2g4", "d8h4"])
+    XCTAssertEqual(camera.game.outcome, "Checkmate · Black wins")
+    XCTAssertThrowsError(try camera.game.play("a2a3"))
+    camera.p = Position().squares.map { $0.isEmpty ? 0.01 : 0.99 }
+    for _ in 0..<16 { XCTAssertNil(camera.read(after: 0.2)) }
+    XCTAssertTrue(camera.game.resetDetected)
+  }
+
+  func testIllegalAndWrongTurnClearOnRestoration() throws {
+    for (from, to, warning) in [(52, 28, "Illegal move"), (12, 28, "Wrong turn")] {
+      var camera = try Camera()
+      camera.prime()
+      camera.p[from] = 0.01
+      camera.p[to] = 0.99
+      for _ in 0..<3 { XCTAssertNil(camera.read()) }
+      XCTAssertNil(camera.game.report["illegal"])
+      for _ in 0..<8 { XCTAssertNil(camera.read()) }
+      XCTAssertEqual((camera.game.report["illegal"] as? String)?.hasPrefix(warning), true)
+      camera.p[from] = 0.99
+      camera.p[to] = 0.01
+      XCTAssertNil(camera.read())
+      XCTAssertNil(camera.game.report["illegal"])
+      XCTAssertTrue(camera.game.moves.isEmpty)
+    }
+  }
+
+  func testReviewRequiresCurrentCandidateAndFreshEvidence() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.prime()
+    camera.p[36] = 0.01
+    camera.shades[27] = 0.85
+    for _ in 0..<3 { XCTAssertNil(camera.read()) }
+    let id = try XCTUnwrap(camera.game.report["proposal"] as? String)
+    XCTAssertThrowsError(try camera.game.review("old", move: "e4d5", at: camera.now))
+    XCTAssertThrowsError(try camera.game.review(id, move: "e4e5", at: camera.now))
+    XCTAssertThrowsError(try camera.game.review(id, move: "e4d5", at: camera.now + 1))
+    XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
+    XCTAssertNil(try camera.game.review(id, move: nil, at: camera.now))
+    XCTAssertNil(camera.game.report["proposal"])
+    XCTAssertThrowsError(try camera.game.review(id, move: "e4d5", at: camera.now))
   }
 }

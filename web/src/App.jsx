@@ -439,7 +439,41 @@ function Mesh({ frame }) {
   );
 }
 
-function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
+function Snapshot({ sid, disabled }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  async function capture() {
+    setSaving(true);
+    setError("");
+    try {
+      const response = await fetch("/api/snapshot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sid, fullFrame: true }),
+      });
+      if (!response.ok) throw new Error((await response.json()).error);
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = `chess-frame-${Date.now()}.zip`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <div>
+      <button disabled={disabled || saving} onClick={capture}>
+        <Camera /> {saving ? "Receiving photo…" : "Capture full-resolution photo"}
+      </button>
+      <small role="status">{error || "Downloads an unmasked colour photo and sensor data, even in Tags only."}</small>
+    </div>
+  );
+}
+
+function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy }) {
   const { feed } = report;
   const [target, setTarget] = useState(null);
   useEffect(() => {
@@ -501,6 +535,8 @@ function Feed({ frame, image, overlay, setOverlay, report, command, busy }) {
                 : "No tags in view · choose Grayscale or Colour to see the whole scene."
               : "The entire camera view is being sent."}
       </small>
+      <Snapshot key={sid} sid={sid} disabled={blank || busy} />
+      {frame?.recognition?.reviewEnabled && <small>Sharing colour board crops with the vision server</small>}
       <div
         className={"screen" + (blank ? " blank" : "")}
         style={{ aspectRatio: w / h }}
@@ -816,12 +852,13 @@ function Moves({ game, command, busy, dimensions }) {
         <div className="row">
           <h3>Board position</h3>
           <span className="badge">
-            {game.turn === "w" ? "White" : "Black"} to move
+            {game.outcome ? "Game over" : (game.turn === "w" ? "White" : "Black") + " to move"}
           </span>
         </div>
-        <p role="status">{game.status}</p>
+        <p role="status">{game.status}{game.inCheck && !game.outcome ? " · Check" : ""}</p>
+        {game.previous && <small>Previous game · {game.previous}</small>}
         <div className="moves">
-          {game.recent.join("  ") || "Standard start"}
+          {game.recent.join("  ") || (game.start ? "Standard start" : "No moves recorded")}
         </div>
         {game.options?.map((name) => (
           <button
@@ -901,6 +938,7 @@ function Live({ status, frame, image, command, busy }) {
         <Feed
           {...{ frame, image, overlay, setOverlay, command, busy }}
           report={status.report}
+          sid={status.sid}
         />
         {page === "calibrate" ? (
           <fieldset className="card" disabled={busy}>

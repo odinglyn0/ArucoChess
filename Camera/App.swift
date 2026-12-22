@@ -858,6 +858,85 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   private var cost = 25.0
   private var summary = [String: Any]()
 
+  private var still: Snapshot?
+
+  private func telemetry(_ frame: ARFrame, _ reading: CMDeviceMotion?) -> [String: Any] {
+    var meta = [String: Any]()
+    let pose = frame.camera.transform
+    let intrinsics = frame.camera.intrinsics
+    let buffer = frame.capturedImage
+    let camera = frame.camera
+    meta["pose"] = [pose.columns.0, pose.columns.1, pose.columns.2, pose.columns.3].flatMap {
+      [$0.x, $0.y, $0.z, $0.w]
+    }
+    meta["intrinsics"] = [
+      intrinsics.columns.0.x, intrinsics.columns.1.y, intrinsics.columns.2.x,
+      intrinsics.columns.2.y,
+    ]
+    meta["tracking"] = String(describing: camera.trackingState)
+    meta["resolution"] = [CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer)]
+    meta["exposureMs"] = camera.exposureDuration * 1000
+    meta["exposureEV"] = camera.exposureOffset
+    meta["light"] = frame.lightEstimate?.ambientIntensity
+    meta["uptime"] = frame.timestamp
+    meta["unixMs"] =
+      (Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime + frame.timestamp) * 1000
+    meta["seq"] = Int(frame.timestamp * 1000)
+    if let m = reading {
+      meta["motionTime"] = m.timestamp
+      meta["gyro"] = [m.rotationRate.x, m.rotationRate.y, m.rotationRate.z]
+      meta["acceleration"] = [m.userAcceleration.x, m.userAcceleration.y, m.userAcceleration.z]
+      meta["gravity"] = [m.gravity.x, m.gravity.y, m.gravity.z]
+      let q = m.attitude.quaternion
+      meta["quaternion"] = [q.x, q.y, q.z, q.w]
+    }
+    return meta
+  }
+
+  private func capture(_ command: [String: Any]) throws {
+    guard let id = command["id"] as? String, UUID(uuidString: id) != nil,
+      let link, link.joined, let board, board.library.settings.video,
+      command["fullFrame"] as? Bool == true, still == nil
+    else { throw BoardError.invalid }
+    let shot = Snapshot(id)
+    still = shot
+    log("High-resolution photo · sharing full frame")
+    session.captureHighResolutionFrame { [weak self, weak shot] frame, _ in
+      guard let self, let shot else { return }
+      let reading = self.motion.deviceMotion
+      self.queue.async {
+        guard self.still === shot else { return }
+        guard let frame, board.library.settings.video else {
+          self.log("High-resolution capture failed")
+          self.stopSnapshot()
+          return
+        }
+        if board.library.settings.sound != false { try? self.audio.play(.ching) }
+        var meta = self.telemetry(frame, reading)
+        meta["observation"] = self.summary
+        meta["moves"] = board.library.moves
+        meta["settings"] = board.library.settings.detector
+        shot.send(frame, metadata: meta, settings: board.library.settings, pair: link.pair) {
+          [weak self, weak shot] ok in
+          guard let self, let shot else { return }
+          self.queue.asyncAfter(deadline: .now() + 1) {
+            guard self.still === shot else { return }
+            self.log(ok ? "Photo sent" : "Photo upload failed")
+            self.stopSnapshot()
+          }
+        }
+      }
+    }
+    queue.asyncAfter(deadline: .now() + 60) { [weak self, weak shot] in
+      if let shot, self?.still === shot { self?.stopSnapshot() }
+    }
+  }
+
+  private func stopSnapshot() {
+    still?.cancel()
+    still = nil
+  }
+
   func resume() {
     guard !running else { return }
     guard ARWorldTrackingConfiguration.isSupported else {
@@ -893,7 +972,12 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
 
         let config = ARWorldTrackingConfiguration()
         config.isAutoFocusEnabled = true
-        if let format = ARWorldTrackingConfiguration.supportedVideoFormats.first(where: {
+        let formats = ARWorldTrackingConfiguration.supportedVideoFormats
+        if let format = formats.first(where: {
+          $0.imageResolution.width == 1920 && $0.framesPerSecond == 30
+            && $0.isRecommendedForHighResolutionFrameCapturing
+        }) ?? ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing
+          ?? formats.first(where: {
           $0.imageResolution.width == 1920 && $0.framesPerSecond == 30
         }) {
           config.videoFormat = format
@@ -930,6 +1014,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   }
 
   private func disconnect(revoke: Bool, scan: Bool) {
+    stopSnapshot()
     self.scanning = scan
     self.focus.reset()
     self.lighting.reset()
@@ -1004,9 +1089,14 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       }
     }
     link.received = { [weak self] command in
+      if command["type"] as? String == "snapshot" {
+        try self?.capture(command)
+        return
+      }
       if command["type"] as? String == "feed" {
         guard let name = command["feed"] as? String else { throw BoardError.invalid }
         if name == "blank" {
+          self?.stopSnapshot()
           try self?.board?.setVideo(false)
           self?.feed = .redacted
         } else {
@@ -1016,6 +1106,14 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         }
         self?.bitrateAlert = BitrateAlert()
         self?.log("feed · " + name)
+        return
+      }
+      if command["type"] as? String == "reviewBoard" || command["type"] as? String == "reviewResult" {
+        let active = self?.board?.reviewEnabled
+        try self?.board?.command(command)
+        if active != self?.board?.reviewEnabled {
+          self?.log(self?.board?.reviewEnabled == true ? "Vision server · sharing board crops" : "Vision server off")
+        }
         return
       }
       try self?.board?.command(command)
@@ -1176,7 +1274,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     }
     if let report = meta["recognition"] as? [String: Any] {
       if let move = meta["played"] as? String {
-        log("confirmed " + move)
+        log((meta["verified"] as? Bool == true ? "vision verified " : "confirmed ") + move)
         try? audio.play(.beep)
       }
       if let age = meta["sampleAgeMs"] as? Int {
@@ -1185,33 +1283,9 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         trace("occupancy · " + reason)
       }
     }
-    let camera = frame.camera
-    meta["pose"] = [pose.columns.0, pose.columns.1, pose.columns.2, pose.columns.3].flatMap {
-      [$0.x, $0.y, $0.z, $0.w]
-    }
-    meta["intrinsics"] = [
-      intrinsics.columns.0.x, intrinsics.columns.1.y, intrinsics.columns.2.x,
-      intrinsics.columns.2.y,
-    ]
-    meta["tracking"] = String(describing: camera.trackingState)
-    meta["resolution"] = [CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer)]
-    meta["exposureMs"] = camera.exposureDuration * 1000
-    meta["exposureEV"] = camera.exposureOffset
-    meta["light"] = frame.lightEstimate?.ambientIntensity
-    meta["uptime"] = frame.timestamp
-    meta["unixMs"] =
-      (Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime + frame.timestamp) * 1000
-    meta["seq"] = Int(frame.timestamp * 1000)
+    meta.merge(telemetry(frame, reading)) { _, new in new }
     meta["frameCount"] = count
     meta["feed"] = config.video ? feed.rawValue : "blank"
-    if let m = reading {
-      meta["motionTime"] = m.timestamp
-      meta["gyro"] = [m.rotationRate.x, m.rotationRate.y, m.rotationRate.z]
-      meta["acceleration"] = [m.userAcceleration.x, m.userAcceleration.y, m.userAcceleration.z]
-      meta["gravity"] = [m.gravity.x, m.gravity.y, m.gravity.z]
-      let q = m.attitude.quaternion
-      meta["quaternion"] = [q.x, q.y, q.z, q.w]
-    }
     meta["detectionMs"] = detectionMs
     let fit = meta["fit"] as? [String: Any] ?? [:]
     let source = fit["source"] as? String ?? "searching"
@@ -1235,7 +1309,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       "ARKit → iPhone · seq \(frameID) · \(meta["tracking"] ?? "?") · "
         + String(
           format: "gyro %.2f rad/s · accel %.2f g · exposure %.1f ms", omega, acceleration,
-          camera.exposureDuration * 1000))
+          frame.camera.exposureDuration * 1000))
     trace(
       "ArUco \(config.family)×\(config.family) · \(detected.isEmpty ? "no markers" : detected) · \(source) · \(engine) \(String(format:"%.1f",inference)) ms · \(edges) edges · \(cells) cells"
     )
@@ -1263,7 +1337,9 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       log("board ready · four anchors and stable square corrections")
       do { try audio.play(.ready) } catch { log("media audio unavailable") }
     }
+    let crop = meta.removeValue(forKey: "reviewCrop")
     summary = meta
+    meta["still"] = still?.header
     guard link.canSend else {
       if config.video {
         link.dropVideo(link.joined ? "two broadcasts waiting for ack" : "connecting to Realtime")
@@ -1272,6 +1348,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     }
     let lines = Array(outbound.prefix(32))
     meta["trace"] = lines
+
     guard var packet = try? JSONSerialization.data(withJSONObject: meta) else {
       if config.video { link.dropVideo("invalid frame metadata") }
       return
@@ -1306,6 +1383,11 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       }
     }
     if config.video && !hasVideo { link.dropVideo("JPEG failed or exceeded packet budget") }
+    if hasVideo, board.reviewEnabled, let crop = crop as? String,
+      packet.count + crop.utf8.count + 32 < 175000
+    {
+      packet.replaceSubrange(0..<1, with: Data(("{\"reviewCrop\":\"" + crop + "\",").utf8))
+    }
     link.frame(packet, video: hasVideo)
   }
 }

@@ -137,6 +137,13 @@ struct Occupancy {
                             INTER_LINEAR,BORDER_CONSTANT,cv::Scalar(128,128));
             cvtColorTwoPlane(y,colour,rgb,COLOR_YUV2RGB_NV12);
         }
+        if (visible==UINT64_MAX && [settings[@"reviewCrop"] boolValue]) {
+            Mat board;
+            cvtColor(rgb(cv::Rect(50,50,400,400)),board,COLOR_RGB2BGR);
+            std::vector<uchar> jpeg;
+            if (imencode(".jpg",board,jpeg,{IMWRITE_JPEG_QUALITY,90}) && jpeg.size()<72000)
+                output[@"reviewCrop"]=[[NSData dataWithBytes:jpeg.data() length:jpeg.size()] base64EncodedStringWithOptions:0];
+        }
         std::lock_guard<std::mutex> lock(state->guard);
         state->waiting=Frame{std::move(rgb),now,stream,visible};
         if (state->busy) return;
