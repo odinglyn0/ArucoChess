@@ -233,37 +233,6 @@ final class StreamReadout: ObservableObject {
   }
 }
 
-struct TagMotion {
-  private var previous = [Int: SIMD2<Double>]()
-  private var lastTime = -Double.infinity
-  private var shutterUntil = -Double.infinity
-  private var shutter = 0.0
-
-  mutating func record(_ tags: [[String: Any]], now: Double) -> Double {
-    var points = [Int: SIMD2<Double>]()
-    var fastest = 0.0
-    let dt = now - lastTime
-    for tag in tags {
-      guard let id = tag["id"] as? Int, tag["held"] as? Bool != true,
-        tag["duplicate"] as? Bool != true,
-        let xy = tag["motionXY"] as? [Double], xy.count == 2
-      else { continue }
-      let p = SIMD2(xy[0], xy[1])
-      points[id] = p
-      guard let last = previous[id], dt > 0, dt < 0.26 else { continue }
-      let distance = simd_distance(last, p)
-      if distance > 0.055 { fastest = max(fastest, distance / dt) }
-    }
-    if fastest > 1 {
-      shutter = min(320, max(120, fastest * 42))
-      shutterUntil = now + 0.5
-    }
-    lastTime = now
-    previous = points
-    return now < shutterUntil ? shutter : 0
-  }
-}
-
 private struct StreamFooter: View {
   @ObservedObject var readout: StreamReadout
   private let colours = [Color.white, Color.mint, Color.orange]
@@ -777,7 +746,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   @Published private(set) var corner: CornerScan?
   private var previousCorner: CornerScan?
   let readout = StreamReadout()
-  private var trail = TagMotion()
 
   private func publishCorner() {
     let next = board?.mode == "calibrate" && link != nil ? board?.scan : nil
@@ -791,7 +759,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   func selectCorner(_ index: Int) {
     queue.async {
       try? self.board?.command(["type": "corner", "index": index])
-      self.feedback = ReadFeedback()
       self.publishCorner()
     }
   }
@@ -841,7 +808,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   }()
   private var lastFrame = 0.0
   private var count = 0
-  private var feedback = ReadFeedback()
   private let audio = MediaFeedback()
   private var quality = 0.65
   private var measurement = BoardMeasure()
@@ -928,12 +894,10 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     self.feed = .redacted
     self.motion.stopDeviceMotionUpdates()
     self.audio.stop()
-    self.feedback = ReadFeedback()
     self.link?.end(revoke: revoke)
     if revoke { ResumeTicket.clear() }
     self.link = nil
     self.publishCorner()
-    self.trail = TagMotion()
     DispatchQueue.main.async {
       self.readout.reset()
     }
@@ -1013,8 +977,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         return
       }
       try self?.board?.command(command)
-      self?.trail = TagMotion()
-      self?.feedback = ReadFeedback()
       self?.publishCorner()
       self?.focus.reset()
       if self?.board?.library.settings.sound == false { self?.audio.stop() }
@@ -1037,7 +999,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     state["feed"] = board.library.settings.video ? feed.rawValue : "blank"
     state["lighting"] = lighting.status
     state["logs"] = Array(events.prefix(12))
-    if board.library.settings.video { state["snapshot"] = board.snapshot }
     state["latest"] = summary
     return state
   }
@@ -1139,7 +1100,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       intrinsics.columns.2.y,
     ]
     prediction["moving"] = moving
-    let hadSnapshot = board.snapshot != nil
     var meta = board.observe(buffer, at: frame.timestamp, motion: prediction)
     if board.mode == "calibrate" {
       meta["calibration"] = board.scan.state
@@ -1148,18 +1108,17 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     if let error = meta["calibrationError"] as? String { log(error) }
     meta["millimetres"] = measurement.update(frame, meta: meta, anchors: config.anchors)
     let tags = meta["tags"] as? [[String: Any]] ?? []
-    let shutter = trail.record(tags, now: frame.timestamp)
-    let retry = meta.removeValue(forKey: "retryTargets") as? [[NSNumber]] ?? []
+    let shutter: Double = moving ? 160 : 0
     let hints = meta.removeValue(forKey: "hints") as? [[NSNumber]] ?? []
     meta["optics"] = focus.update(
-      tags: tags, hints: retry + hints,
+      tags: tags, hints: hints,
       now: frame.timestamp, hold: Double(config.holdMs ?? 450) / 1000, omega: omega,
       focal: Double(frame.camera.intrinsics.columns.0.x), enabled: true, shutter: shutter)
     let detectionMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
     cost = cost * 0.88 + detectionMs * 0.12
     if let adjustment = lighting.adjust(
       meta, now: frame.timestamp,
-      acquired: retry.isEmpty && tags.contains { $0["held"] as? Bool != true },
+      acquired: tags.contains { $0["held"] as? Bool != true },
       moving: moving || shutter > 0)
     {
       log(adjustment)
@@ -1172,24 +1131,12 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     }
     let locked = (meta["grid"] as? [Any])?.count == 9 && meta["gridHeld"] as? Bool != true
     audio.localisation(lost: board.mode == "track" && link.joined && !locked, now: frame.timestamp)
-    if !hadSnapshot && board.snapshot != nil { log("top tag captured") }
-    if let cue = feedback.update(
-      mode: board.mode, snapshot: board.snapshot != nil,
-      recognition: meta["recognition"] as? [String: Any], library: board.library,
-      now: frame.timestamp)
-    {
-      try? audio.play(cue)
-    }
     if let report = meta["recognition"] as? [String: Any] {
-      let recovered = report["recovered"] as? [Int] ?? []
-      let cleared = report["cleared"] as? [Int] ?? []
-      let matched = report["matched"] as? [Int] ?? []
-      if !recovered.isEmpty || !cleared.isEmpty || !matched.isEmpty {
-        trace("tag recovery · decoded \(recovered) · visual match \(matched) · cleared \(cleared)")
+      if let move = meta["played"] as? String {
+        log("confirmed " + move)
+        try? audio.play(.beep)
       }
-      trace(
-        "top tags · \(report["count"] ?? 0) placed · \(report["unknown"] ?? 0) unresolved"
-      )
+      trace("occupancy → legal moves · ply \(report["ply"] ?? 0) · \(report["status"] ?? "?")")
     }
     let camera = frame.camera
     meta["pose"] = [pose.columns.0, pose.columns.1, pose.columns.2, pose.columns.3].flatMap {

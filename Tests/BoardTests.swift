@@ -31,18 +31,6 @@ final class BoardTests: XCTestCase {
           in: CGRect(x: x - 15, y: 800 - y - 15, width: 30, height: 30))
       }
     }
-    try board.command(["type": "mode", "mode": "register"])
-    try draw([(3, 400, 400)])
-    for _ in 0..<2 { _ = board.observe(image) }
-    XCTAssertNil(board.snapshot)
-    _ = board.observe(image)
-    let snap = try XCTUnwrap(board.snapshot)
-    XCTAssertEqual(snap["id"] as? Int, 3)
-    XCTAssertEqual((snap["bytes"] as? [Int])?.count, 2)
-    try board.command([
-      "type": "assign", "id": 3, "family": 4, "piece": "wR", "nonce": try XCTUnwrap(snap["nonce"]),
-    ])
-    XCTAssertEqual(try Board(database).library.pieces.first?.piece, "wR")
     try draw([(90, 720, 80), (91, 80, 80), (92, 80, 720), (93, 720, 720), (3, 680, 680)])
     let result = board.observe(image)
     let tags = try XCTUnwrap(result["tags"] as? [[String: Any]])
@@ -53,19 +41,14 @@ final class BoardTests: XCTestCase {
     XCTAssertEqual((fit["confidence"] as? [Int])?.count, 144)
     XCTAssertEqual(fit["corrected"] as? Bool, false)
     XCTAssertEqual(result["seen"] as? Int, 4)
-    XCTAssertEqual(tags.count, 4)
-    let next = board.observe(image)
-    let stable = try XCTUnwrap(next["tags"] as? [[String: Any]])
-    let marker = try XCTUnwrap(stable.first { $0["id"] as? Int == 3 })
-    let centre = try XCTUnwrap(marker["boardPoint"] as? [NSNumber])
-    XCTAssertEqual(centre.count, 2)
-    XCTAssertLessThan(centre[0].doubleValue, 1)
-    XCTAssertGreaterThan(centre[1].doubleValue, 7)
+    XCTAssertEqual(tags.count, 5)
     let time = ProcessInfo.processInfo.systemUptime
-    _ = board.observe(image, at: time + 0.15)
-    let tracked = board.observe(image, at: time + 0.3)
+    for i in 1...4 { _ = board.observe(image, at: time + 0.1 * Double(i)) }
+    let tracked = board.observe(image, at: time + 0.6)
     let position = try XCTUnwrap(tracked["recognition"] as? [String: Any])
-    XCTAssertEqual((position["ids"] as? [Int])?[56], 3)
+    XCTAssertEqual((position["squares"] as? [String])?[56], "wR")
+    let plane = try XCTUnwrap(tracked["fit"] as? [String: Any])
+    XCTAssertEqual((plane["references"] as? [[String: Any]])?.first?["id"] as? Int, 3)
     for index in 0..<9 {
       for line in [grid[index], grid.map({ $0[index] })] {
         let x = line[0][0].doubleValue
@@ -110,120 +93,68 @@ final class BoardTests: XCTestCase {
     XCTAssertTrue(chirp.allow(at: Date(timeIntervalSince1970: 3720)))
   }
 
-  private struct Scene {
-    var tracker = TopTags()
-    var library = Library(pieces: [
-      Piece(family: 4, id: 4, piece: "bR"),
-      Piece(family: 4, id: 5, piece: "wR"),
-    ])
-    var held = [Int]()
-    var published = [Int]()
-
-    @discardableResult
-    mutating func read(
-      _ time: Double, id: Int? = nil, x: Double = 4.5, clear: [Int] = [],
-      duplicate: Bool = false, seen: Int = 4, matched: [Int] = [], uncertain: [Int] = []
-    ) -> [Int] {
-      var tags = [[String: Any]]()
-      if let id {
-        let point: [Double] = [x, 5.5]
-        tags.append([
-          "id": id, "anchor": false, "boardPoint": point, "pixels": 18, "duplicate": duplicate,
-        ])
-      }
-      var meta: [String: Any] = [
-        "fit": ["segments": 120], "seen": seen, "tags": tags, "clearTags": clear,
-        "presentTags": matched, "uncertainTags": uncertain,
-      ]
-      tracker.update(&meta, library: library, now: time)
-      published = (meta["tags"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? Int }
-      let report = meta["recognition"] as? [String: Any]
-      held = report?["held"] as? [Int] ?? []
-      return report?["ids"] as? [Int] ?? []
+  func testOnlyLegalMovesAdvance() throws {
+    var game = try Game()
+    XCTAssertEqual(game.position.legal.count, 20)
+    XCTAssertThrowsError(try game.play("e2e5"))
+    for name in ["e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7"] {
+      try game.play(name)
     }
+    XCTAssertTrue(game.position.legal.isEmpty)
+  }
 
-    mutating func place(_ id: Int, at start: Double) {
-      for i in 0..<4 { read(start + Double(i) * 0.1, id: id) }
+  func testSpecialMoves() throws {
+    let castled = try Game(moves: ["e2e4","e7e5","g1f3","g8f6","f1e2","f8e7","e1g1"])
+    XCTAssertEqual(castled.position.squares[61], "wR")
+    XCTAssertEqual(castled.position.squares[62], "wK")
+    let passing = try Game(moves: ["e2e4","a7a5","e4e5","f7f5","e5f6"])
+    XCTAssertEqual(passing.position.squares[29], "")
+    XCTAssertEqual(passing.position.squares[21], "wP")
+    var promotion = Position()
+    promotion.squares[8] = "wP"
+    promotion.squares[0] = ""
+    XCTAssertEqual(promotion.legal.filter { $0.from == 8 && $0.to == 0 }.count, 4)
+  }
+
+  func testStableMoveAndCapture() throws {
+    var game = try Game()
+    var p = game.position.squares.map { $0.isEmpty ? 0.01 : 0.99 }
+    var tone = Array(repeating: 0.5, count: 64)
+    var now = 0.0
+    func sample() -> String? {
+      now += 0.2
+      return game.read(p, shades: tone, at: now)
     }
+    for _ in 0..<5 { XCTAssertNil(sample()) }
+    p[52] = 0.01
+    for _ in 0..<4 { XCTAssertNil(sample()) }
+    p[36] = 0.99
+    XCTAssertNil(sample())
+    XCTAssertNil(sample())
+    XCTAssertEqual(sample(), "e2e4")
+    try game.play("e2e4")
+    try game.play("d7d5")
+    p[11] = 0.01
+    p[27] = 0.99
+    for _ in 0..<5 { XCTAssertNil(sample()) }
+    p[36] = 0.01
+    for _ in 0..<5 { XCTAssertNil(sample()) }
+    tone[27] = 0.8
+    XCTAssertNil(sample())
+    XCTAssertNil(sample())
+    XCTAssertEqual(sample(), "e4d5")
   }
 
-  func testTopTagLossAndMove() {
-    var scene = Scene()
-    scene.place(4, at: 0)
-    XCTAssertEqual(scene.read(0.5)[44], 4)
-    XCTAssertTrue(scene.held.isEmpty)
-    XCTAssertEqual(scene.read(3, seen: 0)[44], 4)
-    XCTAssertEqual(scene.held, [44])
-    XCTAssertEqual(scene.read(4, id: 4, duplicate: true)[44], 4)
-    XCTAssertEqual(scene.read(4.1, id: 4, x: 5.01)[44], 4)
-    XCTAssertEqual(scene.read(4.2, id: 4, x: 5.5)[44], 4)
-    XCTAssertEqual(scene.read(4.3, id: 4, x: 5.5)[44], 4)
-    let moved = scene.read(4.4, id: 4, x: 5.5)
-    XCTAssertEqual(moved[44], -1)
-    XCTAssertEqual(moved[45], 4)
-  }
-
-  func testStableCentresNearGridLinesHaveNoDeadZone() {
-    var scene = Scene()
-    for i in 0..<4 { scene.read(Double(i) * 0.1, id: 4, x: 4.98) }
-    XCTAssertEqual(scene.read(0.35)[44], 4)
-    for i in 0..<4 { scene.read(0.4 + Double(i) * 0.1, id: 4, x: 5.02) }
-    let position = scene.read(0.8)
-    XCTAssertEqual(position[44], -1)
-    XCTAssertEqual(position[45], 4)
-  }
-
-  func testPhantomsAndCapturedPieces() {
-    var scene = Scene()
-    scene.read(0, id: 17)
-    XCTAssertTrue(scene.published.isEmpty)
-    scene.read(0.1, id: 4)
-    XCTAssertTrue(scene.published.isEmpty)
-    XCTAssertFalse(scene.read(1).contains(4))
-    scene.place(4, at: 2)
-    scene.place(5, at: 3)
-    XCTAssertEqual(scene.read(4)[44], 5)
-    for i in 1...12 { scene.read(4 + Double(i) * 0.16, clear: [5], seen: 0) }
-    XCTAssertEqual(scene.read(6)[44], 5)
-    for i in 1...12 { scene.read(6 + Double(i) * 0.16, clear: [5]) }
-    XCTAssertEqual(scene.read(8)[44], -1)
-  }
-
-  func testLiftClearsEvenWhenBackgroundHasTexture() {
-    var scene = Scene()
-    scene.place(4, at: 0)
-    for i in 0..<18 {
-      XCTAssertEqual(scene.read(1 + Double(i) * 0.1, matched: [4])[44], 4)
-      XCTAssertTrue(scene.held.isEmpty)
-    }
-    for i in 0..<10 { scene.read(3 + Double(i) * 0.1, uncertain: [4]) }
-    XCTAssertEqual(scene.read(4, matched: [4])[44], 4)
-    for i in 0..<19 { scene.read(5 + Double(i) * 0.1, uncertain: [4]) }
-    XCTAssertEqual(scene.read(7)[44], -1)
-    scene.place(5, at: 8)
-    for i in 0..<5 { scene.read(9 + Double(i) * 0.15, clear: [5]) }
-    XCTAssertEqual(scene.read(10)[44], -1)
-  }
-
-  func testRetryMissingTagAlongsideReadablePiece() {
-    var planner = FocusPlanner()
-    let fresh: [String: Any] = ["id": 5, "focus": [0.2, 0.3]]
-    let retry: [[NSNumber]] = [[0.7, 0.8, 4]]
-    XCTAssertEqual(planner.next(tags: [fresh], hints: [], now: 1, hold: 0.45)?.1, "tag #5")
-    XCTAssertEqual(planner.next(tags: [fresh], hints: retry, now: 2, hold: 0.45)?.1, "retry #4")
-    XCTAssertNil(planner.next(tags: [fresh], hints: retry, now: 2.1, hold: 0.45))
-  }
-
-  func testShortExposureRequiresFreshMotion() {
-    var motion = TagMotion()
-    func tag(_ x: Double, held: Bool = false) -> [[String: Any]] {
-      [["id": 4, "motionXY": [x, 2.0], "held": held]]
-    }
-    XCTAssertEqual(motion.record(tag(1), now: 1), 0)
-    XCTAssertEqual(motion.record(tag(3, held: true), now: 1.1), 0)
-    XCTAssertEqual(motion.record(tag(3), now: 1.2), 0)
-    XCTAssertGreaterThan(motion.record(tag(3.5), now: 1.3), 100)
-    XCTAssertEqual(motion.record([], now: 2), 0)
+  func testPersistenceAndStaleCommand() throws {
+    let db = try Database(path: ":memory:")
+    let board = try Board(db)
+    var buffer: CVPixelBuffer?
+    CVPixelBufferCreate(nil, 256, 256, kCVPixelFormatType_OneComponent8, nil, &buffer)
+    let report = try XCTUnwrap(board.observe(try XCTUnwrap(buffer))["recognition"] as? [String: Any])
+    let revision = try XCTUnwrap(report["revision"] as? String)
+    try board.command(["type":"move", "move":"e2e4", "revision":revision])
+    XCTAssertThrowsError(try board.command(["type":"undo", "revision":revision]))
+    XCTAssertEqual(try Board(db).library.moves, ["e2e4"])
   }
 
   func testWhoopNeedsSustainedNetworkPressure() {
@@ -241,14 +172,6 @@ final class BoardTests: XCTestCase {
       }
       XCTAssertEqual(warnings, congested ? 1 : 0)
     }
-  }
-
-  func testOldAssignmentsLoadWithoutCalibration() throws {
-    let saved = Data(#"{"id":4,"family":4,"piece":"bR","height":0.92}"#.utf8)
-    let piece = try JSONDecoder().decode(Piece.self, from: saved)
-    XCTAssertEqual(piece.piece, "bR")
-    let next = try JSONSerialization.jsonObject(with: JSONEncoder().encode(piece)) as? [String: Any]
-    XCTAssertNil(next?["height"])
   }
 
   func testTagHoldAndEviction() throws {

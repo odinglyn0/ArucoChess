@@ -255,98 +255,12 @@ static Mat fromPair(const Mat &gray, const Points &points, const Points &matched
     return result;
 }
 
-static void recoverSmall(const Mat &gray, const std::vector<Points> &rejected, int family,
-                         NSSet *assigned, std::vector<Points> &corners, std::vector<int> &ids) {
-    if(!assigned.count || rejected.empty()) return;
-    Dictionary dictionary=familyFor(family);
-    DetectorParameters params;
-    params.minMarkerPerimeterRate=0.5;
-    params.errorCorrectionRate=0;
-    params.maxErroneousBitsInBorderRate=0;
-    params.cornerRefinementMethod=CORNER_REFINE_SUBPIX;
-    params.perspectiveRemovePixelPerCell=8;
-    ArucoDetector detector(dictionary,params);
-    int attempts=0;
-    for(const auto &q:rejected) {
-        if(q.size()!=4 || !isContourConvex(q)) continue;
-        double area=contourArea(q);
-        if(area<110 || area>1156) continue;
-        double perimeter=arcLength(q,true);
-        if(area*16<0.72*perimeter*perimeter) continue;
-        Point2f p=centre(q);
-        auto overlaps=[&](const Points &tag) { return norm(centre(tag)-p)<0.6*std::sqrt(area); };
-        if(std::any_of(corners.begin(),corners.end(),overlaps)) continue;
-        auto box=boundingRect(q);
-        int pad=std::max(box.width,box.height)/3+2;
-        box=(box+cv::Size(2*pad,2*pad)-cv::Point(pad,pad)) & cv::Rect(0,0,gray.cols,gray.rows);
-        Mat roi=gray(box);
-        cv::Scalar average,deviation;
-        meanStdDev(roi,average,deviation);
-        if(deviation[0]<28) continue;
-        if(++attempts>24) break;
-        Mat large;
-        resize(roi,large,cv::Size(),3,3,INTER_CUBIC);
-        std::vector<Points> decoded;
-        std::vector<int> found;
-        detector.detectMarkers(large,decoded,found);
-        if(found.size()!=1 || ![assigned containsObject:@(found[0])]) continue;
-        auto tag=decoded.front();
-        for(auto &c:tag) c=(c+Point2f(0.5f,0.5f))/3.f+Point2f(box.x-0.5f,box.y-0.5f);
-        if(norm(centre(tag)-p)>0.22*std::sqrt(area)) continue;
-        ids.push_back(found[0]);
-        corners.push_back(tag);
-    }
-}
-
-static void measureAngle(const Points &pixels, NSArray *k, NSMutableDictionary *fit) {
-    if(pixels.size()!=81 || k.count!=4) return;
-    Points board;
-    for(int r=0;r<=8;++r) for(int f=0;f<=8;++f) board.emplace_back(f,r);
-    Mat h=findHomography(board,pixels,0);
-    if(h.empty() || !checkRange(h)) return;
-    Mat intrinsics=(Mat_<double>(3,3)<<[k[0] doubleValue],0,[k[2] doubleValue],
-                    0,[k[1] doubleValue],[k[3] doubleValue],0,0,1);
-    Mat frame=intrinsics.inv()*h;
-    Mat x=frame.col(0), y=frame.col(1), t=frame.col(2);
-    double scale=(norm(x)+norm(y))*0.5;
-    if(scale<1e-8 || std::abs(norm(x)-norm(y))>0.15*scale ||
-       std::abs(x.dot(y))>0.12*scale*scale) return;
-    Mat normal=x.cross(y);
-    normal/=norm(normal);
-    double altitude=std::abs(normal.dot(t))/scale;
-    Point2d camera(-x.dot(t)/(scale*scale),-y.dot(t)/(scale*scale));
-    double angle=atan2(altitude,norm(camera-Point2d(4,4)))*180/CV_PI;
-    if(altitude>1 && altitude<200 && std::isfinite(angle)) fit[@"angle"]=@(angle);
-}
-
-static const Points unitCell={{0,0},{1,0},{1,1},{0,1}};
-
-static NSArray *footprint(const Points &grid, const Points &tag, int file, int row) {
-    auto cell=SquareMesh::quad(grid,file,row);
-    Points local;
-    perspectiveTransform(tag,local,getPerspectiveTransform(cell,unitCell));
-    NSMutableArray *out=[NSMutableArray arrayWithObject:@(row*8+file)];
-    for(auto p:local) {
-        [out addObject:@(p.x)];
-        [out addObject:@(p.y)];
-    }
-    return out;
-}
-
-static Points projectFootprint(NSArray *saved, const Points &grid) {
-    if(saved.count!=9) return {};
-    int index=[saved[0] intValue];
-    if(index<0 || index>=64) return {};
-    auto cell=SquareMesh::quad(grid,index%8,index/8);
-    Points local, projected;
-    for(int i=1;i<9;i+=2) local.emplace_back([saved[i] floatValue],[saved[i+1] floatValue]);
-    perspectiveTransform(local,projected,getPerspectiveTransform(unitCell,cell));
-    for(auto p:projected) if(!std::isfinite(p.x) || !std::isfinite(p.y)) return {};
-    return projected;
-}
+#include "Plane.hpp"
+#include "Occupancy.hpp"
 
 struct BoardModel {
     SquareMesh mesh;
+    Plane plane;
     Points reference, anchorShape;
     std::vector<int> layout;
     double nextScan = 0;
@@ -356,7 +270,7 @@ struct BoardModel {
     std::shared_ptr<ScanState> scan = std::make_shared<ScanState>();
 
     Mat update(const Mat &gray, NSDictionary *settings, const Points &centres, const Points &points,
-               const std::vector<int> &visible, NSMutableDictionary *details) {
+               const std::vector<int> &visible, const std::map<int,Points> &extras, NSMutableDictionary *details) {
         double now = [settings[@"time"] doubleValue];
         std::vector<int> ids;
         for (NSNumber *key in settings[@"anchors"]) ids.push_back(key.intValue);
@@ -384,7 +298,10 @@ struct BoardModel {
         }
         {
             std::lock_guard<std::mutex> lock(scan->guard);
-            if (scan->result.size() == 16) reference = std::move(scan->result);
+            if (scan->result.size() == 16) {
+                if (reference.empty() || norm(reference,scan->result,NORM_INF)>0.08) plane=Plane();
+                reference=std::move(scan->result);
+            }
             if (complete && !scan->running && (now >= nextScan || (moved && now >= nextScan - 1.1))) {
                 auto state = scan;
                 Mat input = gray.clone();
@@ -435,6 +352,13 @@ struct BoardModel {
                 details[@"source"] = @"anchors";
             }
         }
+        if (complete && !mapping.empty() && (reference.empty() || [details[@"source"] isEqual:@"grid"])) {
+            plane.learn(extras,mapping);
+        }
+        if (mapping.empty()) {
+            mapping=plane.recover(gray,points,reference.empty() ? anchorShape : reference,visible,extras);
+            if (!mapping.empty()) details[@"source"]=@"surface";
+        }
         if(mapping.empty() && visible.size()==3) {
             if(anchorShape.size()==16) {
                 Points matched;
@@ -477,6 +401,7 @@ struct BoardModel {
                 details[@"source"] = @"inertial";
             }
         }
+        details[@"references"]=plane.report(extras,mapping);
         details[@"moving"] = @(moved);
         previousTime = now;
         prior = mapping;
@@ -485,165 +410,8 @@ struct BoardModel {
     }
 };
 
-struct SquareScan {
-    struct Region {
-        cv::Rect box;
-        double score;
-    };
-    int cursor=0;
-    int family=0;
-    Dictionary dictionary;
-    std::unique_ptr<ArucoDetector> decoder;
-    std::map<int,Mat> templates;
-
-    void configure(int size) {
-        if(size==family) return;
-        family=size;
-        dictionary=familyFor(size);
-        templates.clear();
-        DetectorParameters params;
-        params.errorCorrectionRate=1.0/std::max(1,dictionary.maxCorrectionBits);
-        params.maxErroneousBitsInBorderRate=2.1/(size*size);
-        params.adaptiveThreshWinSizeMin=5;
-        params.adaptiveThreshWinSizeMax=35;
-        params.adaptiveThreshWinSizeStep=10;
-        params.minMarkerPerimeterRate=0.15;
-        params.perspectiveRemovePixelPerCell=8;
-        params.cornerRefinementMethod=CORNER_REFINE_SUBPIX;
-        params.cornerRefinementWinSize=3;
-        decoder=std::make_unique<ArucoDetector>(dictionary,params);
-    }
-
-    static double detail(const Mat &patch) {
-        Mat soft,diff;
-        GaussianBlur(patch,soft,cv::Size(5,5),1.1);
-        absdiff(patch,soft,diff);
-        return countNonZero(diff>14);
-    }
-
-    bool matches(const Mat &gray, const Points &predicted, int id) {
-        Mat &pattern=templates[id];
-        constexpr int side=36;
-        if(pattern.empty()) {
-            generateImageMarker(dictionary,id,side,pattern);
-            GaussianBlur(pattern,pattern,cv::Size(5,5),1.1);
-        }
-        const Points bounds={{12,12},{47,12},{47,47},{12,47}};
-        Mat sample,scores;
-        warpPerspective(gray,sample,getPerspectiveTransform(predicted,bounds),cv::Size(60,60));
-        cv::Scalar meanValue,sd;
-        meanStdDev(sample,meanValue,sd);
-        if(sd[0]<10) return false;
-        matchTemplate(sample,pattern,scores,TM_CCOEFF_NORMED);
-        double best=0;
-        minMaxLoc(scores,nullptr,&best);
-        return best>=0.48;
-    }
-
-    void recover(const Mat &gray, cv::Rect box, NSSet *assigned,
-                 std::vector<Points> &corners, std::vector<int> &ids) {
-        if(box.width<14 || box.height<14 || box.area()>100000) return;
-        Mat large,soft;
-        double scale=std::max(box.width,box.height)>128 ? 2 : 3;
-        resize(gray(box),large,cv::Size(),scale,scale,INTER_CUBIC);
-        GaussianBlur(large,soft,cv::Size(),scale*0.75);
-        addWeighted(large,1.7,soft,-0.7,0,large);
-        std::vector<Points> found;
-        std::vector<int> decoded;
-        decoder->detectMarkers(large,found,decoded);
-        for(size_t i=0;i<decoded.size();++i) {
-            int id=decoded[i];
-            if(![assigned containsObject:@(id)] || std::find(ids.begin(),ids.end(),id)!=ids.end()) continue;
-            auto q=found[i];
-            for(auto &c:q) c=(c+Point2f(.5f,.5f))/scale+Point2f(box.x-.5f,box.y-.5f);
-            double area=contourArea(q), perimeter=arcLength(q,true);
-            if(area<110 || area*16<0.65*perimeter*perimeter || !isContourConvex(q)) continue;
-            Point2f p=centre(q);
-            if(std::any_of(corners.begin(),corners.end(),[&](const Points &tag) {
-                return norm(centre(tag)-p)<0.65*std::sqrt(area);
-            })) continue;
-            if(!matches(gray,q,id)) continue;
-            corners.push_back(q);
-            ids.push_back(id);
-        }
-    }
-
-    void run(const Mat &gray, const Points &grid,
-             NSSet *assigned, NSDictionary *watch, std::vector<Points> &corners,
-             std::vector<int> &ids, NSMutableDictionary *evidence) {
-        cv::Rect frame(0,0,gray.cols,gray.rows);
-        std::vector<Region> regions;
-        std::map<int,Points> expected;
-        NSMutableArray *detailCells=[NSMutableArray array];
-        for(int i=0;i<64;++i) {
-            auto quad=SquareMesh::quad(grid,i%8,i/8);
-            auto p=centre(quad);
-            Points inner=quad;
-            for(auto &v:inner) v=p+(v-p)*0.84f;
-            auto box=boundingRect(inner)&frame;
-            if(box.width<12 || box.height<12) continue;
-            double score=detail(gray(box));
-            if(score<24) continue;
-            [detailCells addObject:@(i)];
-            int pad=std::max(box.width,box.height)/3;
-            auto search=(box+cv::Size(pad*2,pad*2)-cv::Point(pad,pad))&frame;
-            regions.push_back({search,score});
-        }
-        auto missing=[&](int id){ return std::find(ids.begin(),ids.end(),id)==ids.end(); };
-        int attempts=0;
-        for(NSNumber *key in watch) {
-            int id=key.intValue;
-            if(!missing(id)) continue;
-            auto quad=projectFootprint(watch[key],grid);
-            if(quad.size()!=4 || !isContourConvex(quad) || contourArea(quad)<72) continue;
-            auto box=boundingRect(quad);
-            int pad=std::max(box.width,box.height)/2;
-            auto search=box+cv::Size(2*pad,2*pad)-cv::Point(pad,pad);
-            if((search&frame)!=search || search.area()>100000) continue;
-            expected[id]=quad;
-            if(attempts<8 && detail(gray(search))>=18) {
-                recover(gray,search,assigned,corners,ids);
-                ++attempts;
-            }
-        }
-        std::sort(regions.begin(),regions.end(),[](auto &a,auto &b){return a.score>b.score;});
-        int tried=0;
-        while(tried<(int)regions.size() && attempts<14) {
-            bool complete=true;
-            for(NSNumber *key in assigned) if(missing(key.intValue)) {complete=false;break;}
-            if(complete) break;
-            auto region=regions[(cursor+tried++)%regions.size()];
-            recover(gray,region.box,assigned,corners,ids);
-            ++attempts;
-        }
-        if(!regions.empty()) cursor=(cursor+tried)%regions.size();
-        NSMutableArray *blank=[NSMutableArray array], *uncertain=[NSMutableArray array];
-        NSMutableArray *targets=[NSMutableArray array], *present=[NSMutableArray array];
-        for(const auto &[id,q]:expected) {
-            if(!missing(id)) continue;
-            auto p=centre(q);
-            auto box=boundingRect(q);
-            if(matches(gray,q,id)) {
-                [present addObject:@(id)];
-            } else if(detail(gray(box))<std::max(10.0,contourArea(q)*0.08)) {
-                [blank addObject:@(id)];
-                continue;
-            } else {
-                [uncertain addObject:@(id)];
-            }
-            [targets addObject:@[@(p.x/gray.cols),@(p.y/gray.rows),@(id)]];
-        }
-        evidence[@"clearTags"]=blank;
-        evidence[@"uncertainTags"]=uncertain;
-        evidence[@"presentTags"]=present;
-        evidence[@"retryTargets"]=targets;
-        evidence[@"detailCells"]=detailCells;
-        evidence[@"retries"]=@(attempts);
-    }
-};
-
 @implementation Detector {
-    SquareScan _scan;
+    Occupancy _occupancy;
     BoardModel _board;
     std::unique_ptr<ArucoDetector> _engine;
     int _family;
@@ -663,7 +431,7 @@ struct SquareScan {
     return png(image);
 }
 
-- (NSDictionary<NSString *, id> *)observe:(CVPixelBufferRef)buffer settings:(NSDictionary<NSString *, id> *)settings capture:(BOOL)capture {
+- (NSDictionary<NSString *, id> *)observe:(CVPixelBufferRef)buffer settings:(NSDictionary<NSString *, id> *)settings {
     if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return @{};
     NSDictionary *result = @{};
     try {
@@ -671,7 +439,12 @@ struct SquareScan {
         Mat gray((int)CVPixelBufferGetHeight(buffer), (int)CVPixelBufferGetWidth(buffer), CV_8UC1,
                  planar ? CVPixelBufferGetBaseAddressOfPlane(buffer, 0) : CVPixelBufferGetBaseAddress(buffer),
                  planar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) : CVPixelBufferGetBytesPerRow(buffer));
-        result = [self analyze:gray settings:settings capture:capture];
+        Mat uv;
+        if (planar && CVPixelBufferGetPlaneCount(buffer)==2) {
+            uv=Mat(gray.rows/2,gray.cols/2,CV_8UC2,CVPixelBufferGetBaseAddressOfPlane(buffer,1),
+                   CVPixelBufferGetBytesPerRowOfPlane(buffer,1));
+        }
+        result = [self analyze:gray uv:uv settings:settings];
     } catch (const cv::Exception &error) {
         result = @{@"problem": [NSString stringWithUTF8String:error.what()]};
     }
@@ -679,7 +452,7 @@ struct SquareScan {
     return result;
 }
 
-- (NSDictionary *)analyze:(const Mat &)gray settings:(NSDictionary *)settings capture:(BOOL)capture {
+- (NSDictionary *)analyze:(const Mat &)gray uv:(const Mat &)uv settings:(NSDictionary *)settings {
     int family = [settings[@"family"] intValue], minimum = [settings[@"minPixels"] intValue];
     bool refine = [settings[@"refine"] boolValue];
     if (!_engine || _family != family || _minimum != minimum || _refine != refine) {
@@ -722,8 +495,6 @@ struct SquareScan {
             corners.erase(corners.begin()+i);
         }
     }
-    NSSet *assigned=settings[@"assigned"];
-    recoverSmall(gray,rejected,family,assigned,corners,ids);
     int winner=4+(int)(std::max_element(votes,votes+3)-votes);
     std::map<int, int> counts;
     std::map<int, Point2f> locations;
@@ -743,7 +514,11 @@ struct SquareScan {
         }
     }
     NSMutableDictionary *fit = [NSMutableDictionary dictionary];
-    Mat mapping = _board.update(gray, settings, src, points, visible, fit);
+    std::map<int,Points> extras;
+    for (size_t i=0;i<ids.size();++i) {
+        if (counts[ids[i]]==1 && ![anchors containsObject:@(ids[i])]) extras[ids[i]]=corners[i];
+    }
+    Mat mapping = _board.update(gray, settings, src, points, visible, extras, fit);
     NSArray *grid = _board.mesh.update(gray, mapping, corners, settings, fit, visible.size()==4);
     if ([fit[@"source"] isEqual:@"two anchors"] && ([fit[@"segments"] intValue]<55 || [fit[@"cells"] intValue]<6)) {
         grid=@[];
@@ -752,21 +527,8 @@ struct SquareScan {
         _board.mesh.filtered.clear();
     }
     bool mapped=grid.count==9 && _board.mesh.pixels.size()==81 && ![fit[@"source"] isEqual:@"inertial"];
-    if(mapped) measureAngle(_board.mesh.pixels,settings[@"intrinsics"],fit);
-    NSMutableDictionary *evidence=[NSMutableDictionary dictionary];
-    size_t original=ids.size();
-    if(mapped && assigned.count && src.size()>=2) {
-        _scan.configure(family);
-        _scan.run(gray,_board.mesh.pixels,assigned,settings[@"watch"],corners,ids,evidence);
-        for(size_t i=original;i<ids.size();++i) {
-            ++counts[ids[i]];
-            locations[ids[i]]=centre(corners[i]);
-        }
-    }
+    if(mapped) cameraPose(_board.mesh.pixels,settings[@"intrinsics"],gray,fit);
     NSMutableArray *markers = [NSMutableArray array];
-    int candidate = -1;
-    int candidates = 0;
-
     for (size_t i = 0; i < ids.size(); ++i) {
         int tag = ids[i];
         Point2f p = locations[tag];
@@ -774,28 +536,13 @@ struct SquareScan {
         bool unique = counts[tag] == 1;
         NSMutableDictionary *item = [@{@"id": @(tag), @"corners": pairs(corners[i]), @"anchor": @(anchor),
                                       @"focus": @[@(p.x / gray.cols), @(p.y / gray.rows)], @"duplicate": @(!unique)} mutableCopy];
-        if (!anchor) {
-            ++candidates;
-            candidate = (int)i;
-            float shortest=FLT_MAX;
-            for(int j=0;j<4;++j) shortest=std::min(shortest,(float)norm(corners[i][j]-corners[i][(j+1)%4]));
-            item[@"pixels"]=@(cvRound(shortest));
-            if(unique && mapped && [assigned containsObject:@(tag)]) {
-                if(i>=original) item[@"recovered"]=@YES;
-                Point2f xy;
-                int file,row;
-                if(_board.mesh.position(p,xy,file,row)) {
-                    item[@"boardPoint"]=@[@(xy.x),@(xy.y)];
-                    item[@"footprint"]=footprint(_board.mesh.pixels,corners[i],file,row);
-                } else {
-                    item[@"offBoard"]=@YES;
-                }
-            }
-        }
         [markers addObject:item];
     }
     NSMutableDictionary *output = [@{@"tags": markers, @"grid": grid, @"fit": fit, @"seen": @(src.size())} mutableCopy];
-    [output addEntriesFromDictionary:evidence];
+    if ([settings[@"tracking"] boolValue]) {
+        bool anchored=mapped && (visible.size()>=3 || [fit[@"source"] isEqual:@"surface"]);
+        _occupancy.update(gray,uv,_board.mesh.pixels,settings,output,anchored);
+    }
     if (ids.empty() && votes[winner-4]) output[@"alternativeFamily"]=@(winner);
     Mat meter;
     resize(gray,meter,cv::Size(64,36),0,0,INTER_AREA);
@@ -804,18 +551,7 @@ struct SquareScan {
     output[@"brightness"]=@(average[0]);
     output[@"contrast"]=@(deviation[0]);
     output[@"glare"]=@(countNonZero(meter>238) / (double)meter.total());
-    if (candidates == 0) output[@"hints"] = focusHints(gray, rejected, minimum);
-    if (capture && candidates == 1) {
-        int tag = ids[candidate];
-        Mat crop;
-        Points target = {{0,0},{255,0},{255,255},{0,255}};
-        warpPerspective(gray, crop, getPerspectiveTransform(corners[candidate], target), cv::Size(256,256));
-        Dictionary dict = familyFor(family);
-        const uchar *raw = dict.bytesList.ptr<uchar>(tag);
-        NSMutableArray *bytes = [NSMutableArray array];
-        for (int i = 0; i < (family * family + 7) / 8; ++i) [bytes addObject:@(raw[i])];
-        output[@"snapshot"] = @{@"id": @(tag), @"bytes": bytes, @"image": png(crop)};
-    }
+    if (ids.empty()) output[@"hints"] = focusHints(gray, rejected, minimum);
     return output;
 }
 @end
