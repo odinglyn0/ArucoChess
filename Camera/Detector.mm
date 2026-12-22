@@ -256,8 +256,8 @@ static Mat fromPair(const Mat &gray, const Points &points, const Points &matched
 }
 
 static void recoverSmall(const Mat &gray, const std::vector<Points> &rejected, int family,
-                         NSDictionary *heights, std::vector<Points> &corners, std::vector<int> &ids) {
-    if(!heights.count || rejected.empty()) return;
+                         NSSet *assigned, std::vector<Points> &corners, std::vector<int> &ids) {
+    if(!assigned.count || rejected.empty()) return;
     Dictionary dictionary=familyFor(family);
     DetectorParameters params;
     params.minMarkerPerimeterRate=0.5;
@@ -289,7 +289,7 @@ static void recoverSmall(const Mat &gray, const std::vector<Points> &rejected, i
         std::vector<Points> decoded;
         std::vector<int> found;
         detector.detectMarkers(large,decoded,found);
-        if(found.size()!=1 || !heights[@(found[0])]) continue;
+        if(found.size()!=1 || ![assigned containsObject:@(found[0])]) continue;
         auto tag=decoded.front();
         for(auto &c:tag) c=(c+Point2f(0.5f,0.5f))/3.f+Point2f(box.x-0.5f,box.y-0.5f);
         if(norm(centre(tag)-p)>0.22*std::sqrt(area)) continue;
@@ -298,66 +298,52 @@ static void recoverSmall(const Mat &gray, const std::vector<Points> &rejected, i
     }
 }
 
-struct TopProjection {
-    Mat plane;
-    Point2d camera;
-    double height=0, angle=0;
-    bool valid=false;
+static void measureAngle(const Points &pixels, NSArray *k, NSMutableDictionary *fit) {
+    if(pixels.size()!=81 || k.count!=4) return;
+    Points board;
+    for(int r=0;r<=8;++r) for(int f=0;f<=8;++f) board.emplace_back(f,r);
+    Mat h=findHomography(board,pixels,0);
+    if(h.empty() || !checkRange(h)) return;
+    Mat intrinsics=(Mat_<double>(3,3)<<[k[0] doubleValue],0,[k[2] doubleValue],
+                    0,[k[1] doubleValue],[k[3] doubleValue],0,0,1);
+    Mat frame=intrinsics.inv()*h;
+    Mat x=frame.col(0), y=frame.col(1), t=frame.col(2);
+    double scale=(norm(x)+norm(y))*0.5;
+    if(scale<1e-8 || std::abs(norm(x)-norm(y))>0.15*scale ||
+       std::abs(x.dot(y))>0.12*scale*scale) return;
+    Mat normal=x.cross(y);
+    normal/=norm(normal);
+    double altitude=std::abs(normal.dot(t))/scale;
+    Point2d camera(-x.dot(t)/(scale*scale),-y.dot(t)/(scale*scale));
+    double angle=atan2(altitude,norm(camera-Point2d(4,4)))*180/CV_PI;
+    if(altitude>1 && altitude<200 && std::isfinite(angle)) fit[@"angle"]=@(angle);
+}
 
-    void fit(const Points &pixels, NSArray *k) {
-        if(pixels.size()!=81 || k.count!=4) return;
-        Points board;
-        for(int r=0;r<=8;++r) for(int f=0;f<=8;++f) board.emplace_back(f,r);
-        Mat h=findHomography(board,pixels,0);
-        if(h.empty() || !checkRange(h)) return;
-        Mat intrinsics=(Mat_<double>(3,3)<<[k[0] doubleValue],0,[k[2] doubleValue],
-                        0,[k[1] doubleValue],[k[3] doubleValue],0,0,1);
-        Mat frame=intrinsics.inv()*h;
-        Mat x=frame.col(0), y=frame.col(1), t=frame.col(2);
-        double scale=(norm(x)+norm(y))*0.5;
-        if(scale<1e-8 || std::abs(norm(x)-norm(y))>0.15*scale ||
-           std::abs(x.dot(y))>0.12*scale*scale) return;
-        Mat normal=x.cross(y);
-        normal/=norm(normal);
-        height=std::abs(normal.dot(t))/scale;
-        camera=Point2d(-x.dot(t)/(scale*scale),-y.dot(t)/(scale*scale));
-        angle=atan2(height,norm(camera-Point2d(4,4)))*180/CV_PI;
-        plane=h.inv();
-        valid=height>1.0 && height<200 && checkRange(plane) && std::isfinite(angle);
-    }
+static const Points unitCell={{0,0},{1,0},{1,1},{0,1}};
 
-    Points project(NSArray *foot, double z, const Mat &image) const {
-        if(foot.count!=8 || z<0 || z>=height) return {};
-        Points planePoints, projected;
-        for(int i=0;i<8;i+=2) {
-            Point2d base([foot[i] doubleValue],[foot[i+1] doubleValue]);
-            planePoints.emplace_back((base-camera*(z/height))*(height/(height-z)));
-        }
-        perspectiveTransform(planePoints,projected,image);
-        for(auto p:projected) if(!std::isfinite(p.x) || !std::isfinite(p.y)) return {};
-        return projected;
+static NSArray *footprint(const Points &grid, const Points &tag, int file, int row) {
+    auto cell=SquareMesh::quad(grid,file,row);
+    Points local;
+    perspectiveTransform(tag,local,getPerspectiveTransform(cell,unitCell));
+    NSMutableArray *out=[NSMutableArray arrayWithObject:@(row*8+file)];
+    for(auto p:local) {
+        [out addObject:@(p.x)];
+        [out addObject:@(p.y)];
     }
+    return out;
+}
 
-    NSArray *footprint(const Points &quad, double z) const {
-        Points points;
-        perspectiveTransform(quad,points,plane);
-        NSMutableArray *out=[NSMutableArray array];
-        for(auto p:points) {
-            Point2d q=Point2d(p)*(1-z/height)+camera*(z/height);
-            [out addObject:@(q.x)];
-            [out addObject:@(q.y)];
-        }
-        return out;
-    }
-
-    NSArray *ray(Point2f pixel) const {
-        Points hit;
-        perspectiveTransform(Points{pixel},hit,plane);
-        auto p=hit.front();
-        if(!std::isfinite(p.x) || !std::isfinite(p.y)) return @[];
-        return @[@(p.x),@(p.y),@((camera.x-p.x)/height),@((camera.y-p.y)/height)];
-    }
-};
+static Points projectFootprint(NSArray *saved, const Points &grid) {
+    if(saved.count!=9) return {};
+    int index=[saved[0] intValue];
+    if(index<0 || index>=64) return {};
+    auto cell=SquareMesh::quad(grid,index%8,index/8);
+    Points local, projected;
+    for(int i=1;i<9;i+=2) local.emplace_back([saved[i] floatValue],[saved[i+1] floatValue]);
+    perspectiveTransform(local,projected,getPerspectiveTransform(unitCell,cell));
+    for(auto p:projected) if(!std::isfinite(p.x) || !std::isfinite(p.y)) return {};
+    return projected;
+}
 
 struct BoardModel {
     SquareMesh mesh;
@@ -503,7 +489,6 @@ struct SquareScan {
     struct Region {
         cv::Rect box;
         double score;
-        int cell;
     };
     int cursor=0;
     int family=0;
@@ -555,7 +540,7 @@ struct SquareScan {
         return best>=0.48;
     }
 
-    void recover(const Mat &gray, cv::Rect box, NSDictionary *heights,
+    void recover(const Mat &gray, cv::Rect box, NSSet *assigned,
                  std::vector<Points> &corners, std::vector<int> &ids) {
         if(box.width<14 || box.height<14 || box.area()>100000) return;
         Mat large,soft;
@@ -568,7 +553,7 @@ struct SquareScan {
         decoder->detectMarkers(large,found,decoded);
         for(size_t i=0;i<decoded.size();++i) {
             int id=decoded[i];
-            if(!heights[@(id)] || std::find(ids.begin(),ids.end(),id)!=ids.end()) continue;
+            if(![assigned containsObject:@(id)] || std::find(ids.begin(),ids.end(),id)!=ids.end()) continue;
             auto q=found[i];
             for(auto &c:q) c=(c+Point2f(.5f,.5f))/scale+Point2f(box.x-.5f,box.y-.5f);
             double area=contourArea(q), perimeter=arcLength(q,true);
@@ -583,11 +568,10 @@ struct SquareScan {
         }
     }
 
-    void run(const Mat &gray, const Points &grid, const TopProjection &projection,
-             NSDictionary *heights, NSDictionary *watch, std::vector<Points> &corners,
+    void run(const Mat &gray, const Points &grid,
+             NSSet *assigned, NSDictionary *watch, std::vector<Points> &corners,
              std::vector<int> &ids, NSMutableDictionary *evidence) {
         cv::Rect frame(0,0,gray.cols,gray.rows);
-        Mat image=projection.plane.inv();
         std::vector<Region> regions;
         std::map<int,Points> expected;
         NSMutableArray *detailCells=[NSMutableArray array];
@@ -603,14 +587,14 @@ struct SquareScan {
             [detailCells addObject:@(i)];
             int pad=std::max(box.width,box.height)/3;
             auto search=(box+cv::Size(pad*2,pad*2)-cv::Point(pad,pad))&frame;
-            regions.push_back({search,score,i});
+            regions.push_back({search,score});
         }
         auto missing=[&](int id){ return std::find(ids.begin(),ids.end(),id)==ids.end(); };
         int attempts=0;
         for(NSNumber *key in watch) {
             int id=key.intValue;
             if(!missing(id)) continue;
-            auto quad=projection.project(watch[key],[heights[key] doubleValue],image);
+            auto quad=projectFootprint(watch[key],grid);
             if(quad.size()!=4 || !isContourConvex(quad) || contourArea(quad)<72) continue;
             auto box=boundingRect(quad);
             int pad=std::max(box.width,box.height)/2;
@@ -618,7 +602,7 @@ struct SquareScan {
             if((search&frame)!=search || search.area()>100000) continue;
             expected[id]=quad;
             if(attempts<8 && detail(gray(search))>=18) {
-                recover(gray,search,heights,corners,ids);
+                recover(gray,search,assigned,corners,ids);
                 ++attempts;
             }
         }
@@ -626,10 +610,10 @@ struct SquareScan {
         int tried=0;
         while(tried<(int)regions.size() && attempts<14) {
             bool complete=true;
-            for(NSNumber *key in heights) if(missing(key.intValue)) {complete=false;break;}
+            for(NSNumber *key in assigned) if(missing(key.intValue)) {complete=false;break;}
             if(complete) break;
             auto region=regions[(cursor+tried++)%regions.size()];
-            recover(gray,region.box,heights,corners,ids);
+            recover(gray,region.box,assigned,corners,ids);
             ++attempts;
         }
         if(!regions.empty()) cursor=(cursor+tried)%regions.size();
@@ -738,8 +722,8 @@ struct SquareScan {
             corners.erase(corners.begin()+i);
         }
     }
-    NSDictionary *heights=settings[@"heights"];
-    recoverSmall(gray,rejected,family,heights,corners,ids);
+    NSSet *assigned=settings[@"assigned"];
+    recoverSmall(gray,rejected,family,assigned,corners,ids);
     int winner=4+(int)(std::max_element(votes,votes+3)-votes);
     std::map<int, int> counts;
     std::map<int, Point2f> locations;
@@ -767,16 +751,13 @@ struct SquareScan {
         _board.prior.release();
         _board.mesh.filtered.clear();
     }
-    TopProjection projection;
-    if (grid.count == 9 && ![fit[@"source"] isEqual:@"inertial"]) {
-        projection.fit(_board.mesh.pixels,settings[@"intrinsics"]);
-        if (projection.valid) fit[@"angle"]=@(projection.angle);
-    }
+    bool mapped=grid.count==9 && _board.mesh.pixels.size()==81 && ![fit[@"source"] isEqual:@"inertial"];
+    if(mapped) measureAngle(_board.mesh.pixels,settings[@"intrinsics"],fit);
     NSMutableDictionary *evidence=[NSMutableDictionary dictionary];
     size_t original=ids.size();
-    if(projection.valid && heights.count && src.size()>=2) {
+    if(mapped && assigned.count && src.size()>=2) {
         _scan.configure(family);
-        _scan.run(gray,_board.mesh.pixels,projection,heights,settings[@"watch"],corners,ids,evidence);
+        _scan.run(gray,_board.mesh.pixels,assigned,settings[@"watch"],corners,ids,evidence);
         for(size_t i=original;i<ids.size();++i) {
             ++counts[ids[i]];
             locations[ids[i]]=centre(corners[i]);
@@ -799,22 +780,15 @@ struct SquareScan {
             float shortest=FLT_MAX;
             for(int j=0;j<4;++j) shortest=std::min(shortest,(float)norm(corners[i][j]-corners[i][(j+1)%4]));
             item[@"pixels"]=@(cvRound(shortest));
-            if(unique && projection.valid) {
-                NSArray *ray=projection.ray(p);
-                item[@"ray"]=ray;
-                double z=[heights[@(tag)] doubleValue];
-                if(heights[@(tag)]) item[@"footprint"]=projection.footprint(corners[i],z);
+            if(unique && mapped && [assigned containsObject:@(tag)]) {
                 if(i>=original) item[@"recovered"]=@YES;
-                if(z>0 && ray.count==4) {
-                    Point2f q([ray[0] doubleValue]+z*[ray[2] doubleValue],
-                              [ray[1] doubleValue]+z*[ray[3] doubleValue]);
-                    Points sensor;
-                    perspectiveTransform(Points{q},sensor,projection.plane.inv());
-                    Point2f xy;
-                    int file,row;
-                    if(_board.mesh.position(sensor.front(),xy,file,row))
-                        item[@"base"]=@[@(xy.x),@(xy.y)];
-                    else item[@"base"]=@[];
+                Point2f xy;
+                int file,row;
+                if(_board.mesh.position(p,xy,file,row)) {
+                    item[@"boardPoint"]=@[@(xy.x),@(xy.y)];
+                    item[@"footprint"]=footprint(_board.mesh.pixels,corners[i],file,row);
+                } else {
+                    item[@"offBoard"]=@YES;
                 }
             }
         }

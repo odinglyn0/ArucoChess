@@ -89,7 +89,7 @@ struct ReadFeedback {
       warned = false
       return .beep
     }
-    if (recognition["unknown"] as? Int ?? 0) > 0 || (recognition["learning"] as? Int ?? 0) > 0 {
+    if (recognition["unknown"] as? Int ?? 0) > 0 {
       return miss(now, after: 2)
     }
     failedSince = nil

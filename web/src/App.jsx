@@ -676,14 +676,13 @@ function AssignedPieces({
                 <th>Piece</th>
                 <th>Square</th>
                 <th>Read</th>
-                <th>Tag height</th>
                 <th aria-label="Actions" />
               </tr>
             </thead>
             <tbody>
               {[...library]
                 .sort((a, b) => a.id - b.id)
-                .map(({ id, piece, family, height }) => {
+                .map(({ id, piece, family }) => {
                   const tag = tags.find((t) => t.id === id && !t.anchor);
                   const index = recognition?.ids.indexOf(id) ?? -1;
                   const cell =
@@ -717,7 +716,6 @@ function AssignedPieces({
                               ? tag.pixels + " px"
                               : "Out of view"}
                       </td>
-                      <td>{height ? "Calibrated" : "Needs sweep"}</td>
                       <td>
                         <button
                           className="text"
@@ -742,9 +740,8 @@ function AssignedPieces({
         <p>No pieces assigned yet. Register one unique tag per piece.</p>
       )}
       <p>
-        Mount each tag flat and centred on top of its piece. Keep the pieces
-        still and move the iPhone sideways with the board in view. The phone
-        saves each height automatically.
+        Centre each tag on top of its piece. The square under the tag centre
+        determines its position.
       </p>
     </section>
   );
@@ -1015,12 +1012,6 @@ function Measurements({ current, history, fit, held }) {
           )}
         </div>
       ) : null}
-      {!current && (
-        <small className="mesh-summary">
-          Keep all four tags visible and move the phone slightly sideways while
-          the board stays still.
-        </small>
-      )}
       {(held || fit?.segments != null) && (
         <small className="mesh-summary">
           {held
@@ -1185,12 +1176,6 @@ function Live({ status, frame, image, command, busy }) {
                       <span>Keep the board and corner markers in view.</span>
                     ) : (
                       <>
-                        {recognition?.learning > 0 && (
-                          <span>
-                            Keep the pieces still and move the phone sideways to
-                            learn {recognition.learning} tag heights.
-                          </span>
-                        )}
                         {recognition?.unassigned > 0 && (
                           <span>
                             {recognition.unassigned} unassigned · open Assigned

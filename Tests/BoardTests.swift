@@ -56,7 +56,16 @@ final class BoardTests: XCTestCase {
     XCTAssertEqual(tags.count, 4)
     let next = board.observe(image)
     let stable = try XCTUnwrap(next["tags"] as? [[String: Any]])
-    XCTAssertTrue(stable.contains { $0["id"] as? Int == 3 })
+    let marker = try XCTUnwrap(stable.first { $0["id"] as? Int == 3 })
+    let centre = try XCTUnwrap(marker["boardPoint"] as? [NSNumber])
+    XCTAssertEqual(centre.count, 2)
+    XCTAssertLessThan(centre[0].doubleValue, 1)
+    XCTAssertGreaterThan(centre[1].doubleValue, 7)
+    let time = ProcessInfo.processInfo.systemUptime
+    _ = board.observe(image, at: time + 0.15)
+    let tracked = board.observe(image, at: time + 0.3)
+    let position = try XCTUnwrap(tracked["recognition"] as? [String: Any])
+    XCTAssertEqual((position["ids"] as? [Int])?[56], 3)
     for index in 0..<9 {
       for line in [grid[index], grid.map({ $0[index] })] {
         let x = line[0][0].doubleValue
@@ -91,8 +100,8 @@ final class BoardTests: XCTestCase {
   private struct Scene {
     var tracker = TopTags()
     var library = Library(pieces: [
-      Piece(family: 4, id: 4, piece: "bR", height: 0.9),
-      Piece(family: 4, id: 5, piece: "wR", height: 0.85),
+      Piece(family: 4, id: 4, piece: "bR"),
+      Piece(family: 4, id: 5, piece: "wR"),
     ])
     var held = [Int]()
     var published = [Int]()
@@ -104,14 +113,16 @@ final class BoardTests: XCTestCase {
     ) -> [Int] {
       var tags = [[String: Any]]()
       if let id {
-        let ray: [Double] = [x, 5.5, 0, 0]
-        tags.append(["id": id, "anchor": false, "ray": ray, "pixels": 18, "duplicate": duplicate])
+        let point: [Double] = [x, 5.5]
+        tags.append([
+          "id": id, "anchor": false, "boardPoint": point, "pixels": 18, "duplicate": duplicate,
+        ])
       }
       var meta: [String: Any] = [
         "fit": ["segments": 120], "seen": seen, "tags": tags, "clearTags": clear,
         "presentTags": matched, "uncertainTags": uncertain,
       ]
-      _ = tracker.update(&meta, library: &library, now: time)
+      tracker.update(&meta, library: library, now: time)
       published = (meta["tags"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? Int }
       let report = meta["recognition"] as? [String: Any]
       held = report?["held"] as? [Int] ?? []
@@ -137,6 +148,16 @@ final class BoardTests: XCTestCase {
     let moved = scene.read(4.4, id: 4, x: 5.5)
     XCTAssertEqual(moved[44], -1)
     XCTAssertEqual(moved[45], 4)
+  }
+
+  func testStableCentresNearGridLinesHaveNoDeadZone() {
+    var scene = Scene()
+    for i in 0..<4 { scene.read(Double(i) * 0.1, id: 4, x: 4.98) }
+    XCTAssertEqual(scene.read(0.35)[44], 4)
+    for i in 0..<4 { scene.read(0.4 + Double(i) * 0.1, id: 4, x: 5.02) }
+    let position = scene.read(0.8)
+    XCTAssertEqual(position[44], -1)
+    XCTAssertEqual(position[45], 4)
   }
 
   func testPhantomsAndCapturedPieces() {
@@ -209,15 +230,12 @@ final class BoardTests: XCTestCase {
     }
   }
 
-  func testHeightFromParallax() throws {
-    var fit = HeightFit()
-    var height: Double?
-    let foot = SIMD2<Double>(4.5, 5.5)
-    for i in 0..<12 {
-      let slope = SIMD2<Double>(Double(i) * 0.04, 0.1)
-      height = fit.add(foot - slope * 0.9, slope, at: Double(i) * 0.1)
-    }
-    XCTAssertEqual(try XCTUnwrap(height), 0.9, accuracy: 0.001)
+  func testOldAssignmentsLoadWithoutCalibration() throws {
+    let saved = Data(#"{"id":4,"family":4,"piece":"bR","height":0.92}"#.utf8)
+    let piece = try JSONDecoder().decode(Piece.self, from: saved)
+    XCTAssertEqual(piece.piece, "bR")
+    let next = try JSONSerialization.jsonObject(with: JSONEncoder().encode(piece)) as? [String: Any]
+    XCTAssertNil(next?["height"])
   }
 
   func testTagHoldAndEviction() throws {

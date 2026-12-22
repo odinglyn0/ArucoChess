@@ -37,7 +37,6 @@ struct Piece: Codable {
   let family: Int
   let id: Int
   let piece: String
-  var height: Double? = nil
 }
 
 struct Library: Codable {
@@ -230,7 +229,6 @@ final class Board {
     try next.accept(step: step, id: id, now: now, fps: library.settings.fps)
     if next.complete {
       var saved = library
-      for i in saved.pieces.indices { saved.pieces[i].height = nil }
       saved.settings.anchors = next.ids.compactMap { $0 }
       guard saved.settings.valid else { throw BoardError.invalid }
       try db.write(saved)
@@ -392,16 +390,16 @@ final class Board {
     let settings = library.settings
     let hold = Double(settings.holdMs ?? 450) / 1000
     let scanning = mode == "register" && settings.video && snapshot == nil
-    var heights = [Int: Double]()
+    var assigned = Set<Int>()
     if mode == "track" {
       for piece in library.pieces where piece.family == settings.family {
-        heights[piece.id] = piece.height ?? 0
+        assigned.insert(piece.id)
       }
     }
     var result = detector.observe(
       buffer,
       settings: settings.detector.merging(motion) { _, new in new }.merging([
-        "time": now, "heights": heights, "watch": tops.watch,
+        "time": now, "assigned": assigned, "watch": tops.watch,
       ]) {
         _, new in new
       }, capture: scanning && count + 1 >= settings.stableFrames)
@@ -448,14 +446,7 @@ final class Board {
     }
     result.removeValue(forKey: "snapshot")
     if mode == "track" {
-      var updates = library
-      let learned = tops.update(&result, library: &updates, now: now)
-      if learned {
-        do {
-          try db.write(updates)
-          library = updates
-        } catch { result["calibrationError"] = "Could not save tag heights" }
-      }
+      tops.update(&result, library: library, now: now)
     }
     if hold > 0 { history.smooth(&result, at: now, hold: hold) }
     return result

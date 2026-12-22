@@ -14,10 +14,15 @@ struct ArucoChessApp: App {
       Group {
         if camera.paired {
           VStack(alignment: .leading, spacing: 0) {
-            Text("initialised")
-              .font(.system(.title2, design: .monospaced, weight: .medium))
-              .accessibilityAddTraits(.isHeader)
-              .padding(.vertical, 18)
+            HStack(spacing: 10) {
+              Text("initialised")
+                .font(.system(.title2, design: .monospaced, weight: .medium))
+                .accessibilityAddTraits(.isHeader)
+              Spacer(minLength: 0)
+              ThermalStatus()
+            }
+            .lineLimit(1).minimumScaleFactor(0.7)
+            .padding(.vertical, 18)
             Divider()
             ScrollView {
               LazyVStack(alignment: .leading, spacing: 10) {
@@ -80,6 +85,37 @@ struct ArucoChessApp: App {
         if next == .active { camera.resume() } else { camera.stop(revoke: false) }
       }
     }
+  }
+}
+
+private struct ThermalStatus: View {
+  @State private var thermal = ProcessInfo.processInfo.thermalState
+  @Environment(\.scenePhase) private var phase
+
+  private var display: (String, Color) {
+    switch thermal {
+    case .nominal: return ("nominal", .secondary)
+    case .fair: return ("fair", .yellow)
+    case .serious: return ("serious", .orange)
+    case .critical: return ("critical", .red)
+    @unknown default: return ("unknown", .secondary)
+    }
+  }
+
+  var body: some View {
+    Label(display.0, systemImage: "thermometer.medium")
+      .font(.system(.caption, design: .monospaced, weight: .medium))
+      .foregroundStyle(display.1)
+      .accessibilityLabel("Thermal state, " + display.0)
+      .onReceive(
+        NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+          .receive(on: DispatchQueue.main)
+      ) { _ in
+        thermal = ProcessInfo.processInfo.thermalState
+      }
+      .onChange(of: phase, initial: true) { _, state in
+        if state == .active { thermal = ProcessInfo.processInfo.thermalState }
+      }
   }
 }
 
@@ -1150,7 +1186,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         trace("tag recovery · decoded \(recovered) · visual match \(matched) · cleared \(cleared)")
       }
       trace(
-        "top tags · \(report["count"] ?? 0) placed · \(report["learning"] ?? 0) need parallax · \(report["unknown"] ?? 0) unresolved"
+        "top tags · \(report["count"] ?? 0) placed · \(report["unknown"] ?? 0) unresolved"
       )
     }
     let camera = frame.camera
