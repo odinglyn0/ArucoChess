@@ -363,7 +363,9 @@ final class Board {
         let seq = cmd["seq"] as? Int, sharedFrames.contains(seq),
         ProcessInfo.processInfo.systemUptime - Double(seq) / 1000 < 1.8,
         let id = cmd["proposal"] as? String else { throw BoardError.stale }
-      if let name = try game.review(id, move: cmd["move"] as? String, at: ProcessInfo.processInfo.systemUptime) {
+      if let name = try game.review(
+        id, move: cmd["move"] as? String, at: ProcessInfo.processInfo.systemUptime,
+        conflict: cmd["conflict"] as? Bool == true) {
         var next = game
         try next.play(name)
         try save(next)
@@ -455,7 +457,10 @@ final class Board {
     parameters["fastSearch"] = fastSearch
     parameters["tracking"] = mode == "track"
     parameters["stream"] = stream
-    if reviewEnabled && now >= nextCrop { parameters["reviewCrop"] = true }
+    if reviewEnabled {
+      parameters["reviewEnabled"] = true
+      if now >= nextCrop { parameters["reviewCrop"] = true }
+    }
     var result = detector.observe(buffer, settings: parameters)
     fastSearch = mode == "track" && settings.fps <= 10 && (result["seen"] as? Int ?? 0) >= 3
     if let proposal = result.removeValue(forKey: "alternativeFamily") as? Int,
@@ -494,6 +499,7 @@ final class Board {
         else { continue }
         result["sampleAgeMs"] = Int((now - time) * 1000)
         result["evidence"] = probabilities.map { Int(($0 * 100).rounded()) }
+        if sample["transitional"] as? Bool == true { continue }
         let move = game.read(
           probabilities, shades: levels, at: time, patterns: tiles, reviewer: reviewEnabled,
           obscured: sample["obscured"] as? [Int] ?? [])

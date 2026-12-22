@@ -424,21 +424,43 @@ struct ContrastDrop {
 }
 
 struct HighlightMeter {
-  private(set) var bias: Float = 0
   private var bright = 0
-  private var clear = 0
+  private var fused = 0
+  private var next = 0.0
+  private var started = 0.0
+  private(set) var active = false
+  private(set) var settlingUntil = 0.0
+  private(set) var target: Float = -4.5
+  private var lastRevision = ""
+  private var lastClipped = false
 
-  mutating func update(clipped: Double, peak: Double, level: Double, reliable: Bool) {
-    let high = reliable && clipped >= 0.12 && level >= 94
-    bright = high ? bright + 1 : 0
-    let low = !reliable || level < 68 || (clipped < 0.015 && peak < 184)
-    clear = low ? clear + 1 : 0
-    if bright >= 2 {
-      bias = max(-1, bias - 0.5)
-      bright = 0
-    } else if clear >= 5 {
-      bias = min(0, bias + 0.5)
-      clear = 0
+  mutating func update(
+    at now: Double, clipped: Double, level: Double, reliable: Bool, paired: Bool,
+    revision: String, changed: Bool
+  ) {
+    if active {
+      fused = paired ? fused + 1 : 0
+      if fused >= 3 || !reliable || now - started >= 1.25 {
+        if !reliable { target = min(-2.5, target + 0.5) }
+        else if fused < 3 { target = max(-5, target - 0.5) }
+        active = false
+        settlingUntil = now + 0.55
+        next = now + (fused >= 3 ? 30 : 8)
+        bright = 0
+      }
+      return
+    }
+    if now < settlingUntil { return }
+    if revision != lastRevision || changed || (clipped >= 0.12 && !lastClipped) {
+      next = min(next, max(started + 4, now + 0.5))
+      lastRevision = revision
+    }
+    lastClipped = clipped >= 0.12
+    bright = reliable && clipped >= 0.12 && level >= 78 ? min(5, bright + 1) : 0
+    if bright >= 4 && now >= next {
+      active = true
+      started = now
+      fused = 0
     }
   }
 }
@@ -526,7 +548,7 @@ private final class CameraLighting {
   func sample(_ meta: [String: Any], at now: Double, tracking: Bool, report: @escaping (String) -> Void) {
     let contrast = meta["contrast"] as? Double ?? 0
     let glare = meta["glare"] as? Double ?? 1
-    let available = tracking && power >= 8 && glare < 0.025 && !MADimFlashingLightsEnabled()
+    let available = tracking && !compensating(at: now) && power >= 8 && glare < 0.025 && !MADimFlashingLightsEnabled()
     if modulation.active {
       if !available || contrast >= 35 { modulation.cancel() }
       return
@@ -561,16 +583,16 @@ private final class CameraLighting {
   }
 
   private var localHighlights = HighlightMeter()
-  var previewLift: Double { Double(max(0, -localHighlights.bias)) }
+  var bracketing: Bool { localHighlights.active }
+  func compensating(at now: Double) -> Bool { bracketing || now < localHighlights.settlingUntil }
+  private var sceneEV: Float = 0
   private var metered = -Double.infinity
   private var power = 0
   private var weak = 0
   private var ev: Float = 0
 
-  func adjust(_ observation: [String: Any], now: Double, acquired: Bool, moving: Bool) -> String? {
-    guard !modulation.active, now - metered > 0.85, let level = observation["brightness"] as? Double
-    else { return nil }
-    metered = now
+  func adjust(_ observation: [String: Any], now: Double, acquired: Bool, moving: Bool, photo: Bool) -> String? {
+    guard !modulation.active, let level = observation["brightness"] as? Double else { return nil }
     let fit = observation["fit"] as? [String: Any]
     let edges = fit?["segments"] as? Int ?? 0
     let contrast = observation["contrast"] as? Double ?? 0
@@ -582,14 +604,35 @@ private final class CameraLighting {
     let thermal = ProcessInfo.processInfo.thermalState
     let hot = thermal == .serious || thermal == .critical
     let clipped = observation["boardGlare"] as? Double ?? 0
-    let reliable = acquired && !moving && edges >= 55 && (observation["seen"] as? Int ?? 0) >= 3
+    let report = observation["recognition"] as? [String: Any]
+    let locked = acquired && !moving && edges >= 55 && (observation["seen"] as? Int ?? 0) >= 3
+    let reliable = locked && !photo && report != nil && observation["fusionRejected"] == nil
+      && (bracketing || (report?["proposal"] == nil && observation["bracketReady"] as? Bool == true
+        && observation["sampleAgeMs"] != nil && report?["illegal"] == nil))
+    let previous = bracketing
     localHighlights.update(
-      clipped: clipped, peak: observation["peakLuma"] as? Double ?? 0,
-      level: observation["boardLuma"] as? Double ?? level, reliable: reliable)
+      at: now, clipped: clipped, level: observation["boardLuma"] as? Double ?? 0,
+      reliable: reliable, paired: observation["fused"] != nil,
+      revision: report?["revision"] as? String ?? "", changed: observation["paused"] != nil)
+    if bracketing || previous || ev != sceneEV {
+      if let device = camera {
+        let target = bracketing ? max(device.minExposureTargetBias, localHighlights.target) : sceneEV
+        if target != ev {
+          do {
+            try apply(["bias": NSNumber(value: target)])
+            ev = target
+            return "glare · EV " + String(target)
+          } catch { return "glare · exposure unavailable" }
+        }
+      }
+      return nil
+    }
+    guard !compensating(at: now), now - metered > 0.85 else { return nil }
+    metered = now
     var next = power
     if hot {
       next = 0
-    } else if glare > 0.10 || level > 160 || clipped >= 0.12 || localHighlights.bias < 0 {
+    } else if glare > 0.10 || level > 160 || clipped >= 0.12 {
       next = max(0, power - 8)
     } else if contrast < 28 && weak >= 2 && glare < 0.025 && level < 126 && power < 30 {
       next = min(30, power + 10)
@@ -601,8 +644,7 @@ private final class CameraLighting {
       next = max(0, power - 4)
     }
     let highlights = glare > 0.10 || level > 180 || (ev < 0 && (glare > 0.03 || level > 152))
-    let sceneBias: Float = highlights ? -0.65 : level < 75 && !moving ? 0.5 : 0
-    let bias = localHighlights.bias < 0 ? min(localHighlights.bias, sceneBias) : sceneBias
+    let bias: Float = highlights ? -0.65 : level < 75 && !moving ? 0.5 : 0
     var changed = false
     if next != power, next == 0 || lamp?.isTorchAvailable == true {
       do {
@@ -616,6 +658,7 @@ private final class CameraLighting {
       do {
         try apply(["bias": NSNumber(value: target)])
         ev = target
+        sceneEV = target
         changed = true
       } catch { return "auto · exposure unavailable" }
     }
@@ -663,6 +706,7 @@ private final class CameraLighting {
     ev = 0
     metered = -.infinity
     localHighlights = HighlightMeter()
+    sceneEV = 0
   }
 }
 
@@ -930,6 +974,21 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     let shot = Snapshot(id)
     still = shot
     log("High-resolution photo · sharing full frame")
+    if lighting.compensating(at: ProcessInfo.processInfo.systemUptime) {
+      queue.asyncAfter(deadline: .now() + 0.9) { [weak self, weak shot] in
+        guard let self, let shot, self.still === shot else { return }
+        self.requestFrame(shot, board: board, pair: link.pair)
+      }
+    } else {
+      requestFrame(shot, board: board, pair: link.pair)
+    }
+    queue.asyncAfter(deadline: .now() + 60) { [weak self, weak shot] in
+      guard let shot, self?.still === shot else { return }
+      self?.stopSnapshot()
+    }
+  }
+
+  private func requestFrame(_ shot: Snapshot, board: Board, pair: Pair) {
     session.captureHighResolutionFrame { [weak self, weak shot] frame, _ in
       guard let self, let shot else { return }
       let reading = self.motion.deviceMotion
@@ -945,7 +1004,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         meta["observation"] = self.summary
         meta["moves"] = board.library.moves
         meta["settings"] = board.library.settings.detector
-        shot.send(frame, metadata: meta, settings: board.library.settings, pair: link.pair) {
+        shot.send(frame, metadata: meta, settings: board.library.settings, pair: pair) {
           [weak self, weak shot] ok in
           guard let self, let shot else { return }
           self.queue.asyncAfter(deadline: .now() + 1) {
@@ -955,9 +1014,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
           }
         }
       }
-    }
-    queue.asyncAfter(deadline: .now() + 60) { [weak self, weak shot] in
-      if let shot, self?.still === shot { self?.stopSnapshot() }
     }
   }
 
@@ -1267,6 +1323,8 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       intrinsics.columns.2.y,
     ]
     prediction["moving"] = moving
+    prediction["bracket"] = lighting.bracketing
+    prediction["settling"] = !lighting.bracketing && lighting.compensating(at: frame.timestamp)
     var meta = board.observe(buffer, at: frame.timestamp, motion: prediction)
     if board.mode == "calibrate" {
       meta["calibration"] = board.scan.state
@@ -1290,7 +1348,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     if let adjustment = lighting.adjust(
       meta, now: frame.timestamp,
       acquired: tags.contains { $0["held"] as? Bool != true },
-      moving: moving || shutter > 0)
+      moving: moving || shutter > 0, photo: still != nil)
     {
       log(adjustment)
     }
@@ -1385,8 +1443,8 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     packet.append(10)
     if config.video {
       var input = CIImage(cvPixelBuffer: buffer)
-      if lighting.previewLift > 0, let level = meta["brightness"] as? Double {
-        let stops = min(3.8, lighting.previewLift * 1.65, 2.15 * log2(max(1, 134 / max(1, level))))
+      if lighting.compensating(at: frame.timestamp), let level = meta["brightness"] as? Double {
+        let stops = min(6.5, 2.15 * log2(max(1, 134 / max(1, level))))
         input = input.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: stops])
       } else if let gain = meta["gain"] as? Double, gain > 1.025 {
         input = input.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: min(1.25, gain)])

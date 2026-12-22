@@ -476,6 +476,26 @@ function Snapshot({ sid, disabled }) {
   );
 }
 
+function squareList(indices) {
+  return indices.map((i) => "abcdefgh"[i % 8] + (8 - Math.floor(i / 8))).join(", ");
+}
+
+function Glare({ frame, sid }) {
+  const [last, remember] = useState(null);
+  const revision = frame?.recognition?.revision;
+  useEffect(() => {
+    if (frame?.fused?.length) remember({ sid, revision, seq: frame.seq, squares: frame.fused });
+  }, [sid, revision, frame]);
+  const age = frame && last ? frame.seq - last.seq : Infinity;
+  const recent = last?.sid === sid && revision && revision === last?.revision && age >= 0 && age < 35000;
+  if (recent && (!frame.obscured?.length || frame.obscured.every((i) => last.squares.includes(i)))) {
+    return <small className="fusion">Exposure fusion · {squareList(last.squares)} · {Math.floor(age / 1000)} s ago</small>;
+  }
+  if (frame?.bracket) return <small className="fusion">Checking a darker exposure…</small>;
+  if (!frame?.obscured?.length) return null;
+  return <small className="glare">Glare obscures {squareList(frame.obscured)} · Checking for a clearer view</small>;
+}
+
 function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy }) {
   const { feed } = report;
   const [target, setTarget] = useState(null);
@@ -564,12 +584,7 @@ function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy })
           )}
         </div>
       )}
-      {!!frame?.obscured?.length && (
-        <small className="glare">
-          Glare obscures {frame.obscured.map((i) => "abcdefgh"[i % 8] + (8 - Math.floor(i / 8))).join(", ")}
-          {" · "}Move the light or tilt the camera slightly
-        </small>
-      )}
+      <Glare frame={frame} sid={sid} />
       <div
         className={"screen" + (blank ? " blank" : "")}
         style={{ aspectRatio: w / h }}
@@ -881,6 +896,24 @@ function Measurements({ current, history, fit, held }) {
   );
 }
 
+function CorrectMove({ game, command }) {
+  const [choice, select] = useState("");
+  return (
+    <details open={game.resolve || undefined}>
+      <summary>Record a missed move</summary>
+      <div className="move-tools">
+        <select aria-label="Legal move" value={choice} onChange={(event) => select(event.target.value)}>
+          <option value="">Select move</option>
+          {game.legal.map((move) => <option key={move}>{move}</option>)}
+        </select>
+        <button disabled={!choice} onClick={() => command({ type: "move", move: choice, revision: game.revision })}>
+          Record
+        </button>
+      </div>
+    </details>
+  );
+}
+
 function Moves({ game, command, busy, dimensions }) {
   if (!game)
     return <section className="card">Waiting for the iPhone position</section>;
@@ -910,6 +943,7 @@ function Moves({ game, command, busy, dimensions }) {
             {name}
           </button>
         ))}
+        {!game.outcome && !!game.legal?.length && <CorrectMove key={game.revision} game={game} command={command} />}
         <div className="move-tools">
           <button disabled={!game.ply} onClick={() => send("undo")}>
             Undo

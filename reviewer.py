@@ -147,7 +147,7 @@ def agrees(scores, expected, margin=0.035):
             and scores[expected] - max(v for k, v in scores.items() if k != expected) >= margin)
 
 
-def black_arrival(game, move, scores, texture, baseline, labels):
+def black_arrival(game, move, scores, texture, baseline, labels, evidence=()):
     src, dst = index(move), index(move[2:])
     dark = (dst // 8 + dst % 8) % 2 == 1
     if (game["squares"][src][0] != "b" or game["squares"][dst] or len(move) != 4
@@ -156,7 +156,9 @@ def black_arrival(game, move, scores, texture, baseline, labels):
     row = scores[dst]
     black = max((val for k, val in row.items() if k.startswith("b")), default=-1)
     white = max((val for k, val in row.items() if k.startswith("w")), default=-1)
-    if black < (0.60 if dark else 0.56) or black < white + 0.045 or black < row[""] - 0.025:
+    strong = (dark and len(evidence) == 64 and evidence[src] < 12 and evidence[dst] > 88
+              and row.get(game["squares"][src], -1) >= 0.64 and texture[dst] >= 16)
+    if black < (0.60 if dark else 0.56) or black < white + 0.045 or black < row[""] - (0.06 if strong else 0.025):
         return False
     if not dark and (black < row[""] + 0.06 or texture[dst] < 30):
         return False
@@ -184,6 +186,40 @@ def lifted(game, scores, move, evidence):
             and matches_colour(scores[dst], game["squares"][src]))
 
 
+def contrast_capture(game, move, scores, evidence):
+    src, dst = index(move), index(move[2:])
+    changes = game.get("appearance", ())
+    colours = game.get("contrastPieces", {})
+    piece = game["squares"][src]
+    victim = game["squares"][dst]
+    if (len(move) != 4 or not victim or colours.get(dst) != piece[0] or len(evidence) != 64
+            or len(changes) != 64 or evidence[src] >= 12 or changes[src] < 5
+            or changes[dst] < 15 or sum(v >= 12 for v in changes) > 6):
+        return False
+    row = scores[dst]
+    maximum = max(row.values())
+    return (agrees(scores[src], "", 0.12) and row.get(piece, -1) >= maximum - 0.10
+            and max((v for k, v in row.items() if k.startswith(piece[0])), default=-1) >= maximum - 0.08)
+
+
+def contrast_pieces(image, texture):
+    import numpy as np
+    core = np.asarray(image.convert("L")).reshape(8, 50, 8, 50).transpose(0, 2, 1, 3)
+    core = core.reshape(64, 50, 50)[:, 7:-7, 7:-7]
+    light = (core > 155).mean(axis=(1, 2))
+    dark = (core < 70).mean(axis=(1, 2))
+    result = {}
+    for i in range(64):
+        if texture[i] < 58 or min(light[i], dark[i]) < 0.16:
+            continue
+        black_square = (i // 8 + i % 8) % 2 == 1
+        if black_square and dark[i] >= 0.40:
+            result[i] = "w"
+        elif not black_square and light[i] >= 0.40:
+            result[i] = "b"
+    return result
+
+
 def visible(game, move):
     hidden = game.get("obscured", ())
     return index(move) not in hidden and index(move[2:]) not in hidden
@@ -199,8 +235,9 @@ def verdict(game, scores, physical=None, evidence=()):
         arriving = piece if len(move) == 4 else piece[0] + move[4].upper()
         if lifted(game, scores, move, evidence) or agrees(scores[src], "") and (
             agrees(scores[dst], arriving)
+            or contrast_capture(game, move, scores, evidence)
             or len(move) == 4 and matches_colour(scores[dst], piece)
-            or physical and black_arrival(game, move, scores, *physical)
+            or physical and black_arrival(game, move, scores, *physical, evidence)
         ):
             supported.append(move)
     return supported[0] if len(supported) == 1 else None
@@ -213,7 +250,7 @@ class Votes:
     def update(self, game, scores, seq, physical=None, evidence=()):
         key = (game["revision"], game.get("proposal"))
         if self.key != key or seq - self.last > 2000:
-            self.key, self.votes = key, []
+            self.key, self.votes, self.conflicts = key, [], []
         elif seq <= self.last:
             return
         self.last = seq
@@ -221,6 +258,14 @@ class Votes:
             return
         self.votes.append(verdict(game, scores, physical, evidence))
         self.votes = self.votes[-6:]
+        moves = game.get("reviewMoves", game["options"])
+        self.conflicts.append(any(
+            not visible(game, move)
+            or agrees(scores[index(move)], game["squares"][index(move)], 0.1)
+            or agrees(scores[index(move[2:])], game["squares"][index(move[2:])], 0.1)
+            for move in moves if move in game["legal"]
+        ))
+        self.conflicts = self.conflicts[-6:]
         if not game.get("reviewReady", True):
             return
         choice = self.votes[-1]
@@ -228,7 +273,7 @@ class Votes:
         if len(self.votes) >= 2 and choice and choice == self.votes[-2]:
             return dict(answer, move=choice)
         if len(self.votes) >= 6 and not game.get("review"):
-            return answer
+            return dict(answer, conflict=sum(self.conflicts) >= 3)
 
 
 START = ([f"b{p}" for p in "RNBQKBNR"] + ["bP"] * 8 + [""] * 32
@@ -253,7 +298,7 @@ def recover(game, scores, texture, baseline, labels, evidence=()):
         victim = game["squares"][dst]
         empty = agrees(scores[src], "", 0.075) or lifted(game, scores, move, evidence)
         if not empty and piece.startswith("b") and scores[src][""] >= 0.70:
-            empty = agrees(scores[src], "", 0.025) and black_arrival(game, move, scores, texture, baseline, labels)
+            empty = agrees(scores[src], "", 0.025) and black_arrival(game, move, scores, texture, baseline, labels, evidence)
         if len(move) != 4 or not empty:
             continue
         if piece.endswith("K") and abs(src - dst) == 2:
@@ -261,9 +306,9 @@ def recover(game, scores, texture, baseline, labels, evidence=()):
         if piece.endswith("P") and move[0] != move[2] and not victim:
             continue
         row = scores[dst]
-        if matches_colour(row, piece) and row[piece] > 0.64:
+        if contrast_capture(game, move, scores, evidence) or matches_colour(row, piece) and row[piece] > 0.64:
             choices.append(move)
-        elif black_arrival(game, move, scores, texture, baseline, labels):
+        elif black_arrival(game, move, scores, texture, baseline, labels, evidence):
             choices.append(move)
     if len(choices) == 1:
         return choices[0]
@@ -326,8 +371,21 @@ async def run(model, learn_current):
         async def send(command):
             if state.get("pending") or state.get("sid") != sid:
                 return False
-            async with client.post(ORIGIN + "/api/command", json=dict(command, sid=sid)) as response:
-                return response.status == 200
+            try:
+                async with client.post(ORIGIN + "/api/command", json=dict(command, sid=sid),
+                                       timeout=aiohttp.ClientTimeout(total=1.2)) as response:
+                    return response.status == 200
+            except (TimeoutError, aiohttp.ClientError):
+                return False
+
+        outgoing = asyncio.Queue(maxsize=1)
+
+        async def submit():
+            while True:
+                command = await outgoing.get()
+                if await send(command):
+                    print(command["type"], command.get("move", "start" if command.get("start") else "inconclusive"),
+                          flush=True)
 
         async def listen():
             nonlocal state
@@ -397,16 +455,21 @@ async def run(model, learn_current):
                 audit = frame["seq"]
                 physical = model.texture(image), model.textures[0], model.labels[:64]
                 evidence = frame.get("evidence", ()) if frame.get("sampleAgeMs", 999) < 400 else ()
+                game["appearance"] = frame.get("appearance", ())
+                game["contrastPieces"] = contrast_pieces(image, physical[0])
                 result = votes.update(game, scores, audit, physical, evidence)
                 choice = recover(game, scores, *physical, evidence)
                 position = recovery.update(game, choice, frame["seq"])
-                if position and await send(position):
-                    print("position", choice, flush=True)
-                if result and await send(result):
-                    print("review", result.get("move", "inconclusive"), flush=True)
+                if position or result:
+                    if outgoing.full():
+                        outgoing.get_nowait()
+                    outgoing.put_nowait(position or result)
+                if frame.get("fused"):
+                    print("fused", frame["baseSeq"], audit, elapsed, "ms",
+                          {square(i): best(scores[i]) or "-" for i in frame["fused"]}, flush=True)
                 overlay.schedule(frame, capture, elapsed)
 
-        tasks = [asyncio.create_task(listen()), asyncio.create_task(process())]
+        tasks = [asyncio.create_task(task()) for task in (listen, process, submit)]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:

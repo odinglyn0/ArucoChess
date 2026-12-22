@@ -263,6 +263,36 @@ final class MoveTrackingTests: XCTestCase {
     }
   }
 
+  func testBorderlineCaptureSurvivesFlickerAndReviewerTimeout() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[36] = 0.02
+    camera.p[27] = 0.03
+    camera.patterns[36] = Data(repeating: 120, count: 36)
+    camera.patterns[27] = Data(Array(repeating: UInt8(40), count: 18) + Array(repeating: UInt8(210), count: 18))
+    var detected: String?
+    for i in 0..<12 {
+      camera.shades[27] = i.isMultiple(of: 2) ? 0.64 : 0.66
+      detected = camera.read(after: 0.17)
+      if detected != nil { break }
+    }
+    XCTAssertEqual(detected, "e4d5")
+  }
+
+  func testWeakCaptureOffersCorrectionWhileStillListening() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.prime()
+    camera.p[36] = 0.01
+    camera.shades[27] = 0.85
+    for _ in 0..<14 { XCTAssertNil(camera.read(after: 0.16)) }
+    XCTAssertEqual(camera.game.report["resolve"] as? Bool, true)
+    let id = try XCTUnwrap(camera.game.report["proposal"] as? String)
+    XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
+  }
+
   func testReviewRequiresCurrentCandidateAndFreshEvidence() throws {
     var camera = try Camera(["e2e4", "d7d5"])
     camera.reviewer = true

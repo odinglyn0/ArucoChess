@@ -865,8 +865,21 @@ pre {
 .scan .activation {
   opacity: 0.6;
 }
+.fusion,
 .glare {
   display: block;
   margin-top: 6px;
+  color: var(--green);
+}
+.glare {
   color: #88510c;
+}
+.game summary {
+  cursor: pointer;
+  font-size: 13px;
+  margin-top: 12px;
+}
+.game select {
+  width: auto;
+  padding: 6px;
 }

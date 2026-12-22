@@ -78,6 +78,19 @@ class ReviewTests(unittest.TestCase):
             self.game["squares"][index("d5")] = "bP"
             self.assertEqual(recover(self.game, self.scores, [], [], []), expected)
 
+    def test_capture_with_disputed_piece_identity_requires_local_change(self):
+        src, dst = index("f3"), index("g5")
+        game = dict(squares=[""] * 64, legal=["f3g5"], options=["f3g5"], contrastPieces={dst: "w"},
+                    appearance=[0] * 64)
+        game["squares"][src], game["squares"][dst] = "wN", "bP"
+        self.scores[dst] = {"": 0.53, "bP": 0.56, "wN": 0.50, "wP": 0.55}
+        evidence = [3] * 64
+        self.assertIsNone(verdict(game, self.scores, evidence=evidence))
+        game["appearance"][src], game["appearance"][dst] = 7, 20
+        self.assertEqual(verdict(game, self.scores, evidence=evidence), "f3g5")
+        game["contrastPieces"][dst] = "b"
+        self.assertIsNone(verdict(game, self.scores, evidence=evidence))
+
     def test_photo_reordering_and_integrity(self):
         photo = Photo("shot")
         photo.key = AESGCM(AESGCM.generate_key(256))

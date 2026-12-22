@@ -151,6 +151,9 @@ struct Game {
   private var reviewing = false
   private var needsReview = false
   private var reviewMessage = ""
+  private var contradicted = false
+  private var blockedSince: Double?
+  private var localVotes = 0
   private var occupancy = [Double]()
   private var activity = [Int]()
   private var verifiedStart = -Double.infinity
@@ -244,6 +247,7 @@ struct Game {
   private var confirmed: Bool { votes >= 3 && last - since >= 0.12 && !missed }
 
   private mutating func resetObservations() {
+    blockedSince = nil
     startSince = nil
     startCount = 0
     starting = false
@@ -254,8 +258,10 @@ struct Game {
 
   private mutating func clearCandidate() {
     proposal = ""
+    localVotes = 0
     needsReview = false
     reviewMessage = ""
+    contradicted = false
     votes = 0
     pending = []
     missed = false
@@ -284,6 +290,10 @@ struct Game {
       "status": outcome ?? illegal ?? (starting ? "Starting position detected" : status),
       "start": starting, "inCheck": position.inCheck,
     ]
+    if let blockedSince, last - blockedSince >= 1.5, outcome == nil, illegal == nil {
+      result["resolve"] = true
+      result["status"] = "Unclear move · confirm or correct"
+    }
     if let outcome { result["outcome"] = outcome }
     if let illegal { result["illegal"] = illegal }
     if request {
@@ -295,13 +305,14 @@ struct Game {
     return result
   }
 
-  mutating func review(_ id: String, move: String?, at now: Double) throws -> String? {
+  mutating func review(_ id: String, move: String?, at now: Double, conflict: Bool = false) throws -> String? {
     guard reviewing, needsReview, confirmed, !id.isEmpty, id == proposal, reviewMessage.isEmpty || move != nil,
       now >= last && now - last < 0.85 else { throw BoardError.stale }
     if let move {
       guard pending.contains(where: { $0.notation == move }) else { throw BoardError.invalid }
       return move
     }
+    contradicted = conflict
     reviewMessage = "Vision inconclusive · choose a move"
     return nil
   }
@@ -448,6 +459,13 @@ struct Game {
     checkStart(p, at: now, patterns: patterns, obscured: obscured)
     if outcome != nil || resetDetected { return nil }
 
+    defer {
+      if uncertain || status == "Multiple pieces moving" {
+        if blockedSince == nil { blockedSince = now }
+      } else {
+        blockedSince = nil
+      }
+    }
     let board = position.squares
     let matches = p.indices.filter { board[$0].isEmpty ? p[$0] < 0.2 : p[$0] > 0.8 }
     let offsets = matches.filter { references[$0].ready }.map {
@@ -543,7 +561,9 @@ struct Game {
       if board[move.to].isEmpty { return true }
       capture = true
       let delta = shades[move.to] - references[move.to].tone - shift
-      return (position.side == "w" ? delta : -delta) > 0.15
+      let change = position.side == "w" ? delta : -delta
+      let textured = vacated && source >= 0.05 && target >= 0.16 && activity[move.to] >= 95
+      return change > 0.15 || (reviewing && textured && change >= 0.09)
     }
 
     for castle in legal where castle.rook != nil {
@@ -590,9 +610,11 @@ struct Game {
     {
       since = now
       votes = 0
+      localVotes = 0
       pending = candidates
       proposal = UUID().uuidString
       reviewMessage = ""
+      contradicted = false
       needsReview = names.count > 1 || p[first.from] >= 0.2 || p[first.to] <= 0.8
         || !board[first.to].isEmpty
         || position.side == "b" && (first.to / 8 + first.to % 8) % 2 == 1
@@ -604,6 +626,16 @@ struct Game {
     status = names.count > 1 ? "Choose move" : "Confirming " + names[0]
     if reviewing && (p[first.from] >= 0.2 || p[first.to] <= 0.8) { needsReview = true }
     if confirmed && needsReview && (reviewing || !reviewMessage.isEmpty) {
+      let delta = shades[first.to] - references[first.to].tone - shift
+      let strongCapture = !board[first.to].isEmpty && activity[first.to] >= 105
+        && differences[first.to] >= 0.17 && (position.side == "w" ? delta : -delta) >= 0.12
+      let strongArrival = board[first.to].isEmpty && p[first.to] > 0.9 && differences[first.to] > 0.12
+      let clear = names.count == 1 && p[first.from] < 0.12 && differences[first.from] >= 0.05
+        && (strongCapture || strongArrival) && differences.filter { $0 > 0.12 }.count <= 5
+      localVotes = clear ? localVotes + 1 : 0
+      if now - since >= 1.5 && localVotes >= 4 && !contradicted {
+        return names[0]
+      }
       status = reviewMessage.isEmpty ? "Checking with vision server" : reviewMessage
       return nil
     }

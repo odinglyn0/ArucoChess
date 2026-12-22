@@ -103,18 +103,28 @@ final class BoardTests: XCTestCase {
     XCTAssertEqual(estimate[8][8][1].doubleValue, grid[8][8][1].doubleValue, accuracy: 3)
   }
 
-  func testLocalGlareNeedsPersistenceAndProtectsShadows() {
+  func testBracketRequiresSustainedGlareAndAlwaysRestoresExposure() {
     var meter = HighlightMeter()
-    meter.update(clipped: 0.9, peak: 254, level: 126, reliable: true)
-    XCTAssertEqual(meter.bias, 0)
-    for _ in 0..<4 { meter.update(clipped: 0.9, peak: 254, level: 126, reliable: true) }
-    XCTAssertEqual(meter.bias, -1)
-    for _ in 0..<4 { meter.update(clipped: 0, peak: 145, level: 110, reliable: true) }
-    XCTAssertEqual(meter.bias, -1)
-    for _ in 0..<6 { meter.update(clipped: 0.8, peak: 251, level: 45, reliable: true) }
-    XCTAssertEqual(meter.bias, 0)
-    for _ in 0..<5 { meter.update(clipped: 0.8, peak: 251, level: 135, reliable: false) }
-    XCTAssertEqual(meter.bias, 0)
+    func sample(_ time: Double, locked: Bool = true, paired: Bool = false) {
+      meter.update(at: time, clipped: 0.9, level: 110, reliable: locked, paired: paired,
+                   revision: "a", changed: false)
+    }
+    for i in 1...3 { sample(Double(i)) }
+    XCTAssertFalse(meter.active)
+    sample(4)
+    XCTAssertTrue(meter.active)
+    for i in 1...3 { sample(4 + Double(i) * 0.2, paired: true) }
+    XCTAssertFalse(meter.active)
+    for i in 5...10 { sample(Double(i)) }
+    XCTAssertFalse(meter.active)
+    sample(36)
+    XCTAssertTrue(meter.active)
+    sample(36.1, locked: false)
+    XCTAssertFalse(meter.active)
+    for i in 45...48 { sample(Double(i)) }
+    XCTAssertTrue(meter.active)
+    sample(49.4)
+    XCTAssertFalse(meter.active)
   }
 
   func testLowContrastNeedsStableLightAndRecovery() {
