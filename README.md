@@ -37,7 +37,7 @@ Choose the ArucoChess target, enable automatic signing and select your Apple tea
 
 ## Following a game
 
-Use diffuse light and start with the standard position, White to move. Keep all 64 squares in view. Hold still until the status reads **Tracking**. Play one legal move, lift your hand away and wait for confirmation before moving again. The model recognises occupancy. The game record supplies identities. A saved position can be displayed before visual confirmation. **New game** clears the saved record. **Undo** and **Enter a missed move** correct it. The record persists locally on the phone across reconnects and app launches.
+Use diffuse light and start with the standard position, White to move. Keep all 64 squares in view. Hold still until the status reads **Tracking**. Play one legal move, lift your hand away and wait for confirmation before moving again. The model recognises occupancy. The game record supplies identities. A saved position can be displayed before visual confirmation. **New game** clears the saved record. **Undo** reverts the most recent move. The record persists locally on the phone across reconnects and app launches.
 
 The tracker requires a stable change pattern that matches the source and destination of a legal move, including rook or en passant changes. Captures also need a change in the expected direction of brightness on the occupied destination. Ambiguous captures and promotions can require a choice. A lifted piece alone should not advance the game. Occlusions, glare, similar piece colours and missed moves can cause mistakes. Occupancy cannot distinguish two pieces swapped on occupied squares or reconstruct an arbitrary midgame position.
 

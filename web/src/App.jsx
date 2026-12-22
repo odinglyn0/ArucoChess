@@ -806,10 +806,9 @@ function Measurements({ current, history, fit, held }) {
 }
 
 function Moves({ game, command, busy, dimensions }) {
-  const [move, setMove] = useState("");
   if (!game)
     return <section className="card">Waiting for the iPhone position</section>;
-  const send = (type) => command({ type, revision: game.revision, move });
+  const send = (type) => command({ type, revision: game.revision });
   return (
     <section className="card game">
       <Board recognition={game} dimensions={dimensions} />
@@ -848,24 +847,6 @@ function Moves({ game, command, busy, dimensions }) {
             New game
           </button>
         </div>
-        <details>
-          <summary>Enter a missed move</summary>
-          <div className="move-tools">
-            <select
-              aria-label="Legal move"
-              value={move}
-              onChange={(event) => setMove(event.target.value)}
-            >
-              <option value="">Select move</option>
-              {game.legal.map((name) => (
-                <option key={name}>{name}</option>
-              ))}
-            </select>
-            <button disabled={!move} onClick={() => send("move")}>
-              Apply
-            </button>
-          </div>
-        </details>
       </fieldset>
     </section>
   );
@@ -895,7 +876,7 @@ function Live({ status, frame, image, command, busy }) {
       return [...old.slice(-7), current];
     });
   }, [signature, current]);
-  const game = frame?.recognition?.legal ? frame.recognition : null;
+  const game = frame?.recognition?.revision ? frame.recognition : null;
   const page = mode === "calibrate" ? mode : "track";
   return (
     <>

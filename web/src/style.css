@@ -810,16 +810,11 @@ pre {
     monospace;
   color: var(--muted);
 }
-.game summary {
-  cursor: pointer;
-  font-size: 13px;
-}
 .move-tools {
   margin: 14px 0;
   flex-wrap: wrap;
 }
-.move-tools button,
-.game select {
+.move-tools button {
   background: #edf2ed;
   color: var(--green);
   padding: 8px;
