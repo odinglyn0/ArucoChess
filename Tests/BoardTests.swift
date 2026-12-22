@@ -5,33 +5,65 @@ import XCTest
 @testable import ArucoChess
 
 final class BoardTests: XCTestCase {
-  func testCornerTrackingAndStraightLines() throws {
-    let database = try Database(path: ":memory:")
-    let board = try Board(database)
+  private func markerImage(_ board: Board, _ tags: [(Int, Int, Int)]) throws -> CVPixelBuffer {
     var buffer: CVPixelBuffer?
     XCTAssertEqual(
       CVPixelBufferCreate(nil, 800, 800, kCVPixelFormatType_OneComponent8, nil, &buffer),
       kCVReturnSuccess)
     let image = try XCTUnwrap(buffer)
-    func draw(_ tags: [(Int, Int, Int)]) throws {
-      CVPixelBufferLockBaseAddress(image, [])
-      defer { CVPixelBufferUnlockBaseAddress(image, []) }
-      let canvas = try XCTUnwrap(
-        CGContext(
-          data: CVPixelBufferGetBaseAddress(image), width: 800, height: 800,
-          bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(image),
-          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
-      canvas.setFillColor(gray: 1, alpha: 1)
-      canvas.fill(CGRect(x: 0, y: 0, width: 800, height: 800))
-      canvas.interpolationQuality = .none
-      for (id, x, y) in tags {
-        let bytes = try XCTUnwrap(Data(base64Encoded: board.detector.marker(id, family: 4)))
-        canvas.draw(
-          try XCTUnwrap(UIImage(data: bytes)?.cgImage),
-          in: CGRect(x: x - 15, y: 800 - y - 15, width: 30, height: 30))
-      }
+    CVPixelBufferLockBaseAddress(image, [])
+    defer { CVPixelBufferUnlockBaseAddress(image, []) }
+    let canvas = try XCTUnwrap(
+      CGContext(
+        data: CVPixelBufferGetBaseAddress(image), width: 800, height: 800,
+        bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(image),
+        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+    canvas.setFillColor(gray: 1, alpha: 1)
+    canvas.fill(CGRect(x: 0, y: 0, width: 800, height: 800))
+    canvas.interpolationQuality = .none
+    for (id, x, y) in tags {
+      let bytes = try XCTUnwrap(Data(base64Encoded: board.detector.marker(id, family: 4)))
+      canvas.draw(
+        try XCTUnwrap(UIImage(data: bytes)?.cgImage),
+        in: CGRect(x: x - 15, y: 800 - y - 15, width: 30, height: 30))
     }
-    try draw([(90, 720, 80), (91, 80, 80), (92, 80, 720), (93, 720, 720), (3, 680, 680)])
+    return image
+  }
+
+  private let markers = [(90, 720, 80), (91, 80, 80), (92, 80, 720), (93, 720, 720), (3, 680, 680)]
+
+  func testOccupancyWorkerProcessesCloselySpacedFramesAcrossReset() throws {
+    let board = try Board(Database(path: ":memory:"))
+    let image = try markerImage(board, markers)
+    var settings = board.library.settings.detector
+    settings["tracking"] = true
+    settings["time"] = 1.0
+    settings["stream"] = "previous"
+    _ = board.detector.observe(image, settings: settings)
+    settings["stream"] = "current"
+    var times = [Double]()
+    for i in 1...250 {
+      settings["time"] = 1.0 + Double(i) * 0.0005
+      let result = board.detector.observe(image, settings: settings)
+      XCTAssertNil(result["paused"])
+      for sample in result["samples"] as? [[String: Any]] ?? [] {
+        XCTAssertEqual(sample["stream"] as? String, "current")
+        XCTAssertEqual((sample["occupied"] as? [Double])?.count, 64)
+        XCTAssertEqual((sample["tone"] as? [Double])?.count, 64)
+        let time = try XCTUnwrap(sample["time"] as? Double)
+        XCTAssertGreaterThan(time, times.last ?? 1)
+        times.append(time)
+      }
+      if times.count >= 3 { break }
+      Thread.sleep(forTimeInterval: 0.04)
+    }
+    XCTAssertGreaterThanOrEqual(times.count, 3)
+  }
+
+  func testCornerTrackingAndStraightLines() throws {
+    let database = try Database(path: ":memory:")
+    let board = try Board(database)
+    let image = try markerImage(board, markers)
     let result = board.observe(image)
     let tags = try XCTUnwrap(result["tags"] as? [[String: Any]])
     let grid = try XCTUnwrap(result["grid"] as? [[[NSNumber]]])
@@ -62,8 +94,8 @@ final class BoardTests: XCTestCase {
         }
       }
     }
-    try draw([(90, 720, 80), (91, 80, 80), (93, 720, 720)])
-    let angled = board.observe(image, at: ProcessInfo.processInfo.systemUptime + 3)
+    let partial = try markerImage(board, [(90, 720, 80), (91, 80, 80), (93, 720, 720)])
+    let angled = board.observe(partial, at: ProcessInfo.processInfo.systemUptime + 3)
     XCTAssertEqual(angled["seen"] as? Int, 3)
     let estimate = try XCTUnwrap(angled["grid"] as? [[[NSNumber]]])
     XCTAssertEqual(estimate.count, 9)
