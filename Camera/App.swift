@@ -1,6 +1,7 @@
 import ARKit
 import AVFoundation
 import CoreMotion
+import MediaAccessibility
 import SwiftUI
 import Vision
 
@@ -233,37 +234,6 @@ final class StreamReadout: ObservableObject {
   }
 }
 
-struct TagMotion {
-  private var previous = [Int: SIMD2<Double>]()
-  private var lastTime = -Double.infinity
-  private var shutterUntil = -Double.infinity
-  private var shutter = 0.0
-
-  mutating func record(_ tags: [[String: Any]], now: Double) -> Double {
-    var points = [Int: SIMD2<Double>]()
-    var fastest = 0.0
-    let dt = now - lastTime
-    for tag in tags {
-      guard let id = tag["id"] as? Int, tag["held"] as? Bool != true,
-        tag["duplicate"] as? Bool != true,
-        let xy = tag["motionXY"] as? [Double], xy.count == 2
-      else { continue }
-      let p = SIMD2(xy[0], xy[1])
-      points[id] = p
-      guard let last = previous[id], dt > 0, dt < 0.26 else { continue }
-      let distance = simd_distance(last, p)
-      if distance > 0.055 { fastest = max(fastest, distance / dt) }
-    }
-    if fastest > 1 {
-      shutter = min(320, max(120, fastest * 42))
-      shutterUntil = now + 0.5
-    }
-    lastTime = now
-    previous = points
-    return now < shutterUntil ? shutter : 0
-  }
-}
-
 private struct StreamFooter: View {
   @ObservedObject var readout: StreamReadout
   private let colours = [Color.white, Color.mint, Color.orange]
@@ -430,7 +400,122 @@ enum FeedMode: String {
   }
 }
 
+struct ContrastDrop {
+  private var since: Double?
+  private var last = -Double.infinity
+  private var next = 0.0
+  private var ready = true
+
+  mutating func trigger(contrast: Double, now: Double, available: Bool) -> Bool {
+    if now - last > 0.45 || now < last { since = nil }
+    last = now
+    if contrast >= 35 { ready = true }
+    guard contrast < 26, contrast > 3, available, ready, now >= next else {
+      since = nil
+      return false
+    }
+    if since == nil { since = now }
+    guard now - (since ?? now) >= 0.35 else { return false }
+    since = nil
+    next = now + 30
+    ready = false
+    return true
+  }
+}
+
+private final class TorchModulation {
+  private let worker = DispatchQueue(label: "chess.light", qos: .userInitiated)
+  private var source: DispatchSourceTimer?
+  private var restore: (() -> Void)?
+
+  var active: Bool { worker.sync { source != nil } }
+
+  func cancel() { worker.sync { finish() } }
+
+  private func finish() {
+    source?.cancel()
+    source = nil
+    restore?()
+    restore = nil
+  }
+
+  private func permitted(_ device: AVCaptureDevice) -> Bool {
+    let thermal = ProcessInfo.processInfo.thermalState
+    return device.isTorchAvailable && device.isTorchActive && device.torchMode == .on
+      && thermal != .serious && thermal != .critical && !MADimFlashingLightsEnabled()
+  }
+
+  private func set(_ level: Float, on device: AVCaptureDevice) throws {
+    try device.lockForConfiguration()
+    defer { device.unlockForConfiguration() }
+    guard device.torchMode == .on && device.isTorchActive else { throw BoardError.lighting }
+    try device.setTorchModeOn(level: level)
+  }
+
+  func begin(_ device: AVCaptureDevice, completion: @escaping (String) -> Void) {
+    worker.sync {
+      let base = device.torchLevel
+      guard source == nil, permitted(device), (0.08...0.5).contains(base) else { return }
+      let high = base * 1.005
+      let timer = DispatchSource.makeTimerSource(queue: worker)
+      source = timer
+      restore = { [weak self] in
+        if device.torchLevel != base { try? self?.set(base, on: device) }
+      }
+      let start = ProcessInfo.processInfo.systemUptime
+      var previous = start
+      var count = 0
+      var measured: Float = 0
+      timer.setEventHandler { [weak self] in
+        guard let self, self.source != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let actual = device.torchLevel
+        let error = abs(now - start - Double(count) * 0.025)
+        guard count < 40, now - start < 1, error < 0.010, count == 0 || now - previous >= 0.016,
+          self.permitted(device), abs(actual - base) <= base * 0.008
+        else {
+          self.finish()
+          completion("torch · 20 Hz target · \(count) level requests in \(Int((now-start)*1000)) ms")
+          return
+        }
+        if count == 1 { measured = actual }
+        if count == 2 && measured <= actual {
+          self.finish()
+          completion("torch · level step unresolved · steady illumination")
+          return
+        }
+        do {
+          try self.set(count.isMultiple(of: 2) ? high : base, on: device)
+          previous = now
+          count += 1
+        } catch {
+          self.finish()
+          completion("torch · modulation unavailable")
+        }
+      }
+      timer.schedule(deadline: .now(), repeating: .milliseconds(25), leeway: .milliseconds(1))
+      timer.resume()
+    }
+  }
+}
+
 private final class CameraLighting {
+  private let modulation = TorchModulation()
+  private var drop = ContrastDrop()
+
+  func sample(_ meta: [String: Any], at now: Double, tracking: Bool, report: @escaping (String) -> Void) {
+    let contrast = meta["contrast"] as? Double ?? 0
+    let glare = meta["glare"] as? Double ?? 1
+    let available = tracking && power >= 8 && glare < 0.025 && !MADimFlashingLightsEnabled()
+    if modulation.active {
+      if !available || contrast >= 35 { modulation.cancel() }
+      return
+    }
+    if drop.trigger(contrast: contrast, now: now, available: available), let lamp {
+      modulation.begin(lamp, completion: report)
+    }
+  }
+
   private var camera: AVCaptureDevice? {
     ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera
   }
@@ -455,97 +540,22 @@ private final class CameraLighting {
     ]
   }
 
-  private var requested = ProcessInfo.processInfo.environment["ARUCO_TORCH_PULSE"] == "1"
-  private var baseline = [Double]()
-  private var started: Double?
-  private var pulseTime: Double?
-  private var response: String?
-
-  func samplePulse(_ frame: ARFrame, queue: DispatchQueue, report: @escaping (String) -> Void) {
-    guard requested || pulseTime != nil else { return }
-    let now = frame.timestamp
-    if started == nil { started = now }
-    guard now - (started ?? now) > 1.2 else { return }
-    let buffer = frame.capturedImage
-    guard CVPixelBufferIsPlanar(buffer),
-      CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess
-    else { return }
-    defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-    guard let plane = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return }
-    let row = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
-    let w = CVPixelBufferGetWidthOfPlane(buffer, 0)
-    let h = CVPixelBufferGetHeightOfPlane(buffer, 0)
-    var sum = 0
-    var count = 0
-    let bytes = plane.assumingMemoryBound(to: UInt8.self)
-    for y in stride(from: h / 4, to: h * 3 / 4, by: 12) {
-      for x in stride(from: w / 4, to: w * 3 / 4, by: 12) {
-        sum += Int(bytes[row * y + x])
-        count += 1
-      }
-    }
-    let luma = Double(sum) / Double(max(count, 1))
-    if let pulseTime {
-      let before = baseline.reduce(0, +) / Double(baseline.count)
-      if response == nil && now > pulseTime && luma > before + max(9, before * 0.10) {
-        response = String(
-          format: "first brighter frame %.0f ms · luma %.0f → %.0f", (now - pulseTime) * 1000,
-          before, luma)
-      }
-      return
-    }
-    baseline.append(luma)
-    guard baseline.count >= 6 else { return }
-    if baseline.count > 6 { baseline.removeFirst() }
-    guard (baseline.max() ?? 0) - (baseline.min() ?? 0) < 6 else {
-      if now - (started ?? now) > 8 {
-        requested = false
-        report("torch pulse skipped · scene changing")
-      }
-      return
-    }
-    requested = false
-    guard let lamp, lamp.isTorchAvailable,
-      ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
-    else {
-      report("torch pulse skipped · torch unavailable or phone hot")
-      return
-    }
-    let level = min(70, power + 32)
-    let command = ProcessInfo.processInfo.systemUptime
-    do { try apply(["torch": level]) } catch {
-      report("torch pulse unavailable")
-      return
-    }
-    pulseTime = command
-    report("torch pulse · \(level)%")
-    queue.asyncAfter(deadline: .now() + 0.24) { [weak self] in
-      guard let self, self.pulseTime == command else { return }
-      self.pulseTime = nil
-      do { try self.apply(["torch": self.power]) } catch {
-        try? self.apply(["torch": 0])
-        self.power = 0
-      }
-      self.metered = ProcessInfo.processInfo.systemUptime
-      let result = self.response ?? "no clear brightness response"
-      report("torch pulse · " + result)
-    }
-  }
-
   private var metered = -Double.infinity
   private var power = 0
   private var weak = 0
   private var ev: Float = 0
 
   func adjust(_ observation: [String: Any], now: Double, acquired: Bool, moving: Bool) -> String? {
-    guard pulseTime == nil, now - metered > 0.85, let level = observation["brightness"] as? Double
+    guard !modulation.active, now - metered > 0.85, let level = observation["brightness"] as? Double
     else { return nil }
     metered = now
     let fit = observation["fit"] as? [String: Any]
     let edges = fit?["segments"] as? Int ?? 0
     let contrast = observation["contrast"] as? Double ?? 0
     let glare = observation["glare"] as? Double ?? 0
-    let poor = !acquired || (fit?["source"] != nil && edges < 60)
+    let optics = observation["optics"] as? [String: Any]
+    let focusing = optics?["adjusting"] as? Bool == true
+    let poor = !acquired || focusing || contrast < 23 || (fit?["source"] != nil && edges < 60)
     weak = poor ? min(5, weak + 1) : 0
     let thermal = ProcessInfo.processInfo.thermalState
     let hot = thermal == .serious || thermal == .critical
@@ -554,6 +564,8 @@ private final class CameraLighting {
       next = 0
     } else if glare > 0.10 || level > 160 {
       next = max(0, power - 8)
+    } else if contrast < 28 && weak >= 2 && glare < 0.025 && level < 126 && power < 30 {
+      next = min(30, power + 10)
     } else if moving && level < 125 && glare < 0.04 && power < 24 {
       next = power + 6
     } else if level < 48 || (weak >= 2 && (level < 88 || (contrast < 23 && level < 112))) {
@@ -613,9 +625,7 @@ private final class CameraLighting {
   }
 
   func reset() {
-    pulseTime = nil
-    baseline.removeAll()
-    started = nil
+    modulation.cancel()
     if torchSet { try? apply(["torch": 0]) }
     if let initialBias { try? apply(["bias": NSNumber(value: initialBias)]) }
     initialBias = nil
@@ -777,7 +787,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   @Published private(set) var corner: CornerScan?
   private var previousCorner: CornerScan?
   let readout = StreamReadout()
-  private var trail = TagMotion()
 
   private func publishCorner() {
     let next = board?.mode == "calibrate" && link != nil ? board?.scan : nil
@@ -791,7 +800,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   func selectCorner(_ index: Int) {
     queue.async {
       try? self.board?.command(["type": "corner", "index": index])
-      self.feedback = ReadFeedback()
       self.publishCorner()
     }
   }
@@ -841,7 +849,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   }()
   private var lastFrame = 0.0
   private var count = 0
-  private var feedback = ReadFeedback()
   private let audio = MediaFeedback()
   private var quality = 0.65
   private var measurement = BoardMeasure()
@@ -928,12 +935,10 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     self.feed = .redacted
     self.motion.stopDeviceMotionUpdates()
     self.audio.stop()
-    self.feedback = ReadFeedback()
     self.link?.end(revoke: revoke)
     if revoke { ResumeTicket.clear() }
     self.link = nil
     self.publishCorner()
-    self.trail = TagMotion()
     DispatchQueue.main.async {
       self.readout.reset()
     }
@@ -1013,8 +1018,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         return
       }
       try self?.board?.command(command)
-      self?.trail = TagMotion()
-      self?.feedback = ReadFeedback()
       self?.publishCorner()
       self?.focus.reset()
       if self?.board?.library.settings.sound == false { self?.audio.stop() }
@@ -1029,7 +1032,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   }
 
   private func report() -> [String: Any] {
-    guard let board, let bytes = try? JSONEncoder().encode(board.library),
+    guard let board, let bytes = try? JSONEncoder().encode(Library(settings: board.library.settings)),
       var state = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any]
     else { return [:] }
     state["mode"] = board.mode
@@ -1037,7 +1040,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     state["feed"] = board.library.settings.video ? feed.rawValue : "blank"
     state["lighting"] = lighting.status
     state["logs"] = Array(events.prefix(12))
-    if board.library.settings.video { state["snapshot"] = board.snapshot }
     state["latest"] = summary
     return state
   }
@@ -1093,7 +1095,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       return
     }
     guard let board, let link, link.authenticated else { return }
-    lighting.samplePulse(frame, queue: queue) { [weak self] line in self?.log(line) }
     let config = board.library.settings
     guard frame.timestamp - lastFrame >= 1.0 / Double(config.fps) - 0.002 else { return }
     if config.video && lastSampleTime > 0 {
@@ -1139,7 +1140,6 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       intrinsics.columns.2.y,
     ]
     prediction["moving"] = moving
-    let hadSnapshot = board.snapshot != nil
     var meta = board.observe(buffer, at: frame.timestamp, motion: prediction)
     if board.mode == "calibrate" {
       meta["calibration"] = board.scan.state
@@ -1148,18 +1148,21 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     if let error = meta["calibrationError"] as? String { log(error) }
     meta["millimetres"] = measurement.update(frame, meta: meta, anchors: config.anchors)
     let tags = meta["tags"] as? [[String: Any]] ?? []
-    let shutter = trail.record(tags, now: frame.timestamp)
-    let retry = meta.removeValue(forKey: "retryTargets") as? [[NSNumber]] ?? []
+    let shutter: Double = moving ? 160 : 0
     let hints = meta.removeValue(forKey: "hints") as? [[NSNumber]] ?? []
     meta["optics"] = focus.update(
-      tags: tags, hints: retry + hints,
+      tags: tags, hints: hints,
       now: frame.timestamp, hold: Double(config.holdMs ?? 450) / 1000, omega: omega,
       focal: Double(frame.camera.intrinsics.columns.0.x), enabled: true, shutter: shutter)
     let detectionMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
     cost = cost * 0.88 + detectionMs * 0.12
+    lighting.sample(meta, at: frame.timestamp, tracking: link.joined) {
+      [weak self] message in
+      self?.queue.async { [weak self] in self?.log(message) }
+    }
     if let adjustment = lighting.adjust(
       meta, now: frame.timestamp,
-      acquired: retry.isEmpty && tags.contains { $0["held"] as? Bool != true },
+      acquired: tags.contains { $0["held"] as? Bool != true },
       moving: moving || shutter > 0)
     {
       log(adjustment)
@@ -1170,24 +1173,12 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     {
       log(change)
     }
-    if !hadSnapshot && board.snapshot != nil { log("top tag captured") }
-    if let cue = feedback.update(
-      mode: board.mode, snapshot: board.snapshot != nil,
-      recognition: meta["recognition"] as? [String: Any], library: board.library,
-      now: frame.timestamp)
-    {
-      try? audio.play(cue)
-    }
     if let report = meta["recognition"] as? [String: Any] {
-      let recovered = report["recovered"] as? [Int] ?? []
-      let cleared = report["cleared"] as? [Int] ?? []
-      let matched = report["matched"] as? [Int] ?? []
-      if !recovered.isEmpty || !cleared.isEmpty || !matched.isEmpty {
-        trace("tag recovery · decoded \(recovered) · visual match \(matched) · cleared \(cleared)")
+      if let move = meta["played"] as? String {
+        log("confirmed " + move)
+        try? audio.play(.beep)
       }
-      trace(
-        "top tags · \(report["count"] ?? 0) placed · \(report["unknown"] ?? 0) unresolved"
-      )
+      trace("occupancy → legal moves · ply \(report["ply"] ?? 0) · \(report["status"] ?? "?")")
     }
     let camera = frame.camera
     meta["pose"] = [pose.columns.0, pose.columns.1, pose.columns.2, pose.columns.3].flatMap {
@@ -1230,6 +1221,8 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     let detected = tags.filter { $0["held"] as? Bool != true }.map { tag in
       "#\(tag["id"] ?? "?")"
     }.joined(separator: " ")
+    let gain = meta["gain"] as? Double ?? 1
+    trace(String(format: "optics · contrast %.1f · gain %.2f×", meta["contrast"] as? Double ?? 0, gain))
     let engine = fit["model"] as? String ?? "idle"
     let inference = fit["inferenceMs"] as? Double ?? 0
     let frameID = meta["seq"] as? Int ?? 0
@@ -1282,7 +1275,10 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     var hasVideo = false
     packet.append(10)
     if config.video {
-      let input = CIImage(cvPixelBuffer: buffer)
+      var input = CIImage(cvPixelBuffer: buffer)
+      if let gain = meta["gain"] as? Double, gain > 1.025 {
+        input = input.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: min(1.25, gain)])
+      }
       let scale = min(1.0, CGFloat(config.width) / input.extent.width)
       let image = feed.render(input, tags: tags).transformed(
         by: CGAffineTransform(scaleX: scale, y: scale))
