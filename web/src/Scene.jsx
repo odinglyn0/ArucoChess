@@ -1,3 +1,4 @@
+import { cameraTracker } from "./cameraPose";
 import React, { useEffect, useRef, useState } from "react";
 import * as T from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
@@ -250,6 +251,17 @@ function viewport(host, axes) {
     new T.LineBasicMaterial({ color: amber }),
   );
   body.add(outline);
+  const beam = new T.Line(
+    new T.BufferGeometry().setFromPoints([vector(), vector(0, 0, -1)]),
+    new T.LineDashedMaterial({
+      color: amber,
+      transparent: true,
+      opacity: 0.75,
+      dashSize: 0.14,
+      gapSize: 0.1,
+    }),
+  );
+  phone.add(beam);
   const target = vector(),
     rotation = new T.Quaternion();
   const flags = Array.from({ length: 8 }, () => {
@@ -295,11 +307,11 @@ function viewport(host, axes) {
     const focus =
       phone.visible && !top ? target.clone().multiplyScalar(0.45) : vector();
     const distance =
-      Math.max(16, focus.length() * 2.9 + 7) / Math.min(1, view.aspect);
+      Math.max(16, focus.length() * 3.25 + 10) / Math.min(1, view.aspect);
     view.position
       .copy(focus)
       .addScaledVector(
-        top ? vector(0, 1, 0.001) : vector(0.64, 0.77, 1).normalize(),
+        top ? vector(0, 1, 0.001) : vector(1, 0.62, 0.76).normalize(),
         top ? 12 : distance,
       );
     orbit.target.copy(focus);
@@ -349,19 +361,32 @@ function viewport(host, axes) {
     phone.visible = !!pose;
     if (pose) {
       target.fromArray(pose.eye);
-      const matrix = new T.Matrix4().lookAt(
-        vector(),
-        vector(...pose.forward),
-        vector(...pose.up),
-      );
-      rotation.setFromRotationMatrix(matrix);
-      frame.scale.set(pose.width * 2, pose.height * 2, 2);
+      rotation.copy(pose.orientation);
+      const depth = Math.max(2.4, Math.min(6, target.length() * 0.28));
+      frame.scale.set(pose.width * depth, pose.height * depth, depth);
+      const direction = vector(0, 0, -1).applyQuaternion(rotation);
+      const length = direction.y < -0.01 ? -target.y / direction.y : 0;
+      beam.visible = length > depth && length < 80;
+      if (beam.visible) {
+        const points = beam.geometry.attributes.position;
+        points.setZ(0, -depth);
+        points.setZ(1, -length);
+        points.needsUpdate = true;
+        beam.computeLineDistances();
+        beam.frustumCulled = false;
+      }
       if (!seen || performance.now() - seen > 450) {
         phone.position.copy(target);
         phone.quaternion.copy(rotation);
       }
       seen = performance.now();
-      if (!fitted && !touched) {
+      view.updateMatrixWorld();
+      const projected = target.clone().project(view);
+      const outside =
+        Math.abs(projected.x) > 0.85 ||
+        Math.abs(projected.y) > 0.81 ||
+        projected.z > 1;
+      if ((!fitted || outside) && !touched) {
         fit();
         fitted = true;
       }
@@ -411,7 +436,7 @@ function viewport(host, axes) {
   };
 }
 
-export default function Scene({ game, frame }) {
+export default function Scene({ game, frame, anchors }) {
   const host = useRef(),
     axes = useRef(),
     stage = useRef();
@@ -428,13 +453,17 @@ export default function Scene({ game, frame }) {
       stage.current = null;
     };
   }, []);
-  const pose = frame?.fit?.scene;
+  const tracker = useRef(null);
+  if (!tracker.current) tracker.current = cameraTracker();
+  const [label, setLabel] = useState(null);
   useEffect(() => {
+    const pose = tracker.current(frame, anchors);
+    setLabel(pose?.label);
     stage.current?.update(game?.squares, pose, frame?.fit?.references);
     setStale(false);
     const timer = setTimeout(() => setStale(true), 1300);
     return () => clearTimeout(timer);
-  }, [frame, game, pose]);
+  }, [frame, game, anchors]);
   return (
     <section className="view3d">
       <div className="toolbar">
@@ -454,8 +483,8 @@ export default function Scene({ game, frame }) {
           User Perspective
           <br />
           <span>
-            {pose && !stale
-              ? "iPhone 14 · " + pose.error.toFixed(1) + " px RMS"
+            {label && !stale
+              ? "iPhone 14 · " + label
               : "Camera · seeking board"}
           </span>
         </div>

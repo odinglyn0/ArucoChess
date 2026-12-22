@@ -920,7 +920,7 @@ function Live({ status, frame, image, command, busy }) {
             </p>
           </fieldset>
         ) : (
-          <Scene game={game} frame={frame} />
+          <Scene game={game} frame={frame} anchors={settings.anchors} />
         )}
         {page === "track" && (
           <Moves
