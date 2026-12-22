@@ -7,6 +7,7 @@ final class MoveTrackingTests: XCTestCase {
     var game: Game
     var p: [Double]
     var shades = Array(repeating: 0.5, count: 64)
+    var patterns = Array(repeating: Data(), count: 64)
     var now = 0.0
 
     init(_ moves: [String] = []) throws {
@@ -16,7 +17,7 @@ final class MoveTrackingTests: XCTestCase {
 
     mutating func read(after delay: Double = 0.08) -> String? {
       now += delay
-      return game.read(p, shades: shades, at: now)
+      return game.read(p, shades: shades, at: now, patterns: patterns)
     }
 
     mutating func prime() {
@@ -50,6 +51,31 @@ final class MoveTrackingTests: XCTestCase {
     try camera.game.play("e2e4")
     try camera.confirm("e7e5")
     XCTAssertEqual(camera.game.moves, ["e2e4", "e7e5"])
+  }
+
+  func testFlickeringPredictionsAndHandOverSeveralSquares() throws {
+    var camera = try Camera(["e2e4"])
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[8] = 0.02
+    camera.p[24] = 0.97
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    for i in [8, 24, 25, 32] { camera.patterns[i] = Data(repeating: 175, count: 36) }
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    for i in [25, 32] { camera.patterns[i] = Data(repeating: 100, count: 36) }
+    try camera.confirm("a7a5")
+  }
+
+  func testKnightLeavesSquareThatModelStillCallsOccupied() throws {
+    var camera = try Camera(["e2e4", "e7e5"])
+    camera.patterns = Array(repeating: Data(repeating: 90, count: 36), count: 64)
+    camera.patterns[62] = Data(repeating: 220, count: 36)
+    camera.prime()
+    camera.p[45] = 0.97
+    camera.patterns[45] = Data(repeating: 220, count: 36)
+    for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    camera.patterns[62] = Data(repeating: 90, count: 36)
+    try camera.confirm("g1f3")
   }
 
   func testOneUncertainSampleAndBriefLossOfLock() throws {

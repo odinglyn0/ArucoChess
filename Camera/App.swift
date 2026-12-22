@@ -573,7 +573,8 @@ private final class CameraLighting {
     } else if !poor && level > 125 && contrast > 36 {
       next = max(0, power - 4)
     }
-    let bias: Float = glare > 0.10 || level > 180 ? -0.65 : level < 75 && !moving ? 0.5 : 0
+    let highlights = glare > 0.10 || level > 180 || (ev < 0 && (glare > 0.03 || level > 92))
+    let bias: Float = highlights ? -0.65 : level < 75 && !moving ? 0.5 : 0
     var changed = false
     if next != power, next == 0 || lamp?.isTorchAvailable == true {
       do {
@@ -1328,7 +1329,8 @@ struct FocusPlanner {
       return (0...1).contains(p.x) && (0...1).contains(p.y) ? p : nil
     }
     let fresh = tags.filter { $0["held"] as? Bool != true && $0["duplicate"] as? Bool != true }
-    let candidates = fresh.filter { $0["anchor"] as? Bool != true }
+    let anchors = fresh.filter { $0["anchor"] as? Bool == true }
+    let candidates = anchors.count >= 3 ? anchors : fresh.filter { $0["anchor"] as? Bool != true }
     let choices = candidates.isEmpty ? fresh : candidates
     let ids = Set(choices.compactMap { $0["id"] as? Int })
     let missing = hints.filter { $0.count == 3 && !ids.contains($0[2].intValue) }
@@ -1349,7 +1351,7 @@ struct FocusPlanner {
       }
     }
     let recent = ids.subtracting(previous)
-    let id = recent.min() ?? targetID.flatMap { ids.contains($0) ? $0 : nil } ?? ids.min()
+    let id = targetID.flatMap { ids.contains($0) ? $0 : nil } ?? recent.min() ?? ids.min()
     let hint = hints.compactMap(location).min { a, b in
       let ref = point ?? CGPoint(x: 0.5, y: 0.5)
       return hypot(a.x - ref.x, a.y - ref.y) < hypot(b.x - ref.x, b.y - ref.y)

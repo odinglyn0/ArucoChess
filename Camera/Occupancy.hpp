@@ -37,6 +37,7 @@ struct Occupancy {
             for (int c=0;c<3;++c) planes[c].convertTo(planes[c],CV_32F,1/(255*sigma[c]),-mu[c]/sigma[c]);
             Mat luma;
             cvtColor(image,luma,COLOR_RGB2GRAY);
+            NSMutableArray *patterns=[NSMutableArray arrayWithCapacity:64];
             NSMutableArray *occupied=[NSMutableArray array], *tones=[NSMutableArray array];
             for (int row=0;row<8;++row) {
                 @autoreleasepool {
@@ -48,6 +49,9 @@ struct Occupancy {
                         }
                         auto core=cv::Rect(rect.x+36,rect.y+36,28,28);
                         [tones addObject:@(mean(luma(core))[0]/255)];
+                        Mat tile;
+                        resize(luma(cv::Rect(rect.x+32,rect.y+32,36,36)),tile,cv::Size(6,6),0,0,INTER_AREA);
+                        [patterns addObject:[NSData dataWithBytes:tile.data length:tile.total()]];
                     }
                     id<MLFeatureProvider> prediction=[model predictionFromFeatures:input error:nil];
                     MLMultiArray *logits=[prediction featureValueForName:@"logits"].multiArrayValue;
@@ -60,7 +64,7 @@ struct Occupancy {
                     }
                 }
             }
-            return @{@"time":@(frame.time),@"stream":frame.stream,@"occupied":occupied,@"tone":tones};
+            return @{@"time":@(frame.time),@"stream":frame.stream,@"occupied":occupied,@"tone":tones,@"patterns":patterns};
         }
 
         void run() {

@@ -400,11 +400,14 @@ final class Board {
       let samples = result.removeValue(forKey: "samples") as? [[String: Any]] ?? []
       for sample in samples where sample["stream"] as? String == stream {
         guard let probabilities = sample["occupied"] as? [Double],
-          let levels = sample["tone"] as? [Double], let time = sample["time"] as? Double
+          let levels = sample["tone"] as? [Double], let time = sample["time"] as? Double,
+          let tiles = sample["patterns"] as? [Data]
         else { continue }
         result["sampleAgeMs"] = Int((now - time) * 1000)
         result["evidence"] = probabilities.map { Int(($0 * 100).rounded()) }
-        if let move = game.read(probabilities, shades: levels, at: time) {
+        let move = game.read(probabilities, shades: levels, at: time, patterns: tiles)
+        result["appearance"] = game.appearance
+        if let move {
           do {
             var next = game
             try next.play(move)

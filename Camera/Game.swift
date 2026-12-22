@@ -130,6 +130,8 @@ struct Game {
   private struct Reference {
     var tone = 0.0
     var readings = 0
+    var pattern = Data()
+    var stable = 0
     var ready: Bool { readings >= 2 }
   }
 
@@ -137,6 +139,8 @@ struct Game {
   private var last = -Double.infinity
   private var pending = [Move]()
   private var lastShades = [Double]()
+  private var lastPatterns = [Data]()
+  private(set) var appearance = [Int]()
   private var since = 0.0
   private var votes = 0
   private var missed = false
@@ -154,7 +158,7 @@ struct Game {
     revision = UUID().uuidString
     if confirmed && pending.contains(where: { $0.notation == name }) {
       for square in move.squares {
-        references[square] = Reference(tone: lastShades[square], readings: 2)
+        references[square] = Reference(tone: lastShades[square], readings: 2, pattern: lastPatterns[square])
       }
       clearCandidate()
       status = "Tracking"
@@ -192,8 +196,20 @@ struct Game {
     ]
   }
 
-  mutating func read(_ p: [Double], shades: [Double], at now: Double) -> String? {
-    guard p.count == 64, shades.count == 64, now.isFinite,
+  private static func difference(_ a: Data, _ b: Data, shift: Double = 0) -> Double {
+    guard !a.isEmpty, a.count == b.count else { return 0 }
+    var total = 0.0
+    for i in a.indices {
+      total += abs((Double(a[i]) - Double(b[i])) / 255 - shift)
+    }
+    return total / Double(a.count)
+  }
+
+  mutating func read(
+    _ p: [Double], shades: [Double], at now: Double,
+    patterns: [Data] = Array(repeating: Data(), count: 64)
+  ) -> String? {
+    guard p.count == 64, shades.count == 64, patterns.count == 64, now.isFinite,
       p.allSatisfy({ (0...1).contains($0) }), shades.allSatisfy({ $0.isFinite })
     else {
       pause("Occupancy unavailable")
@@ -209,20 +225,56 @@ struct Game {
       shades[$0] - references[$0].tone
     }.sorted()
     let shift = offsets.isEmpty ? 0 : offsets[offsets.count / 2]
+    let differences = p.indices.map {
+      Self.difference(patterns[$0], references[$0].pattern, shift: shift)
+    }
+    appearance = differences.map { Int(($0 * 100).rounded()) }
+    for i in p.indices where !references[i].ready && !patterns[i].isEmpty && p[i] != 0.5 {
+      if references[i].pattern.isEmpty || differences[i] > 0.04 {
+        references[i].stable = 0
+      }
+      references[i].stable += 1
+      references[i].pattern = patterns[i]
+      references[i].tone = shades[i]
+      if references[i].stable >= 5 { references[i].readings = 2 }
+    }
     for i in matches {
       if !references[i].ready {
         references[i].tone = shades[i]
+        references[i].pattern = patterns[i]
         references[i].readings += 1
       } else if abs(shades[i] - references[i].tone) < 0.08 {
         references[i].tone += 0.08 * (shades[i] - references[i].tone)
       }
     }
 
+    let disturbed = p.indices.filter { i in
+      guard references[i].ready else { return false }
+      let flipped = board[i].isEmpty ? p[i] > 0.8 : p[i] < 0.2
+      return flipped && (patterns[i].isEmpty || differences[i] > 0.065)
+    }
     var capture = false
     var candidates = legal.filter { move in
-      guard p[move.from] < 0.2, p[move.to] > 0.8,
-        move.squares.allSatisfy({ references[$0].ready })
-      else { return false }
+      let involved = move.squares
+      guard involved.allSatisfy({
+        references[$0].ready && p[$0] != 0.5 && (patterns[$0].isEmpty || differences[$0] >= 0.055)
+      }) else { return false }
+      let vacated = p[move.from] < 0.2
+      let filled = p[move.to] > 0.8
+      if !vacated || !filled {
+        guard board[move.to].isEmpty, move.rook == nil, move.removed == nil,
+          vacated || filled, differences[move.from] > 0.12, differences[move.to] > 0.12
+        else { return false }
+      }
+      for square in involved {
+        let nearby = p.indices.filter { other in
+          !involved.contains(other) && abs(other % 8 - square % 8) <= 1
+            && abs(other / 8 - square / 8) <= 1
+        }
+        if nearby.filter({ differences[$0] > 0.12 }).count >= 2
+          || nearby.filter({ disturbed.contains($0) }).count >= 2
+        { return false }
+      }
       if let (from, to) = move.rook { return p[from] < 0.2 && p[to] > 0.8 }
       if let victim = move.removed { return p[victim] < 0.2 }
       if board[move.to].isEmpty { return true }
@@ -251,7 +303,7 @@ struct Game {
       clearCandidate()
       if capture {
         status = "Waiting for capture evidence"
-      } else if legal.contains(where: { references[$0.from].ready && p[$0.from] < 0.2 }) {
+      } else if legal.contains(where: { disturbed.contains($0.from) }) {
         status = "Waiting for a legal move"
       } else {
         status = legal.contains { $0.squares.allSatisfy { references[$0].ready } }
@@ -267,13 +319,17 @@ struct Game {
     let names = candidates.map(\.notation)
     if names != pending.map(\.notation)
       || candidates.contains(where: { move in
-        move.squares.contains { abs(shades[$0] - lastShades[$0]) > 0.10 }
+        move.squares.contains {
+          abs(shades[$0] - lastShades[$0]) > 0.10
+            || Self.difference(patterns[$0], lastPatterns[$0]) > 0.065
+        }
       })
     {
       since = now
       votes = 0
       pending = candidates
     }
+    lastPatterns = patterns
     lastShades = shades
     votes += 1
     missed = false
