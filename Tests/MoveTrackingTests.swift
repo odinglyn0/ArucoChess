@@ -78,6 +78,53 @@ final class MoveTrackingTests: XCTestCase {
     try camera.confirm("g1f3")
   }
 
+  func testPawnLiftThenGlareAndTwoCaptures() throws {
+    var camera = try Camera(["e2e4", "e7e5", "g1f3", "b8c6"])
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[51] = 0.03
+    camera.patterns[51] = Data(repeating: 175, count: 36)
+    XCTAssertNil(camera.read())
+    camera.p[51] = 0.74
+    camera.patterns[51] = Data(repeating: 125, count: 36)
+    camera.p[35] = 0.98
+    camera.patterns[35] = Data(repeating: 175, count: 36)
+    camera.shades[35] = 0.79
+    try camera.confirm("d2d4")
+    camera.p[28] = 0.03
+    camera.patterns[28] = Data(repeating: 117, count: 36)
+    camera.patterns[35] = Data(repeating: 94, count: 36)
+    camera.shades[35] = 0.36
+    try camera.confirm("e5d4")
+    camera.p[45] = 0.03
+    camera.patterns[45] = Data(repeating: 145, count: 36)
+    camera.patterns[35] = Data(repeating: 195, count: 36)
+    camera.shades[35] = 0.77
+    try camera.confirm("f3d4")
+  }
+
+  func testLiftExpiresOrCancelsWhenPieceReturns() throws {
+    for returned in [true, false] {
+      var camera = try Camera()
+      camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+      camera.prime()
+      camera.p[51] = 0.03
+      camera.patterns[51] = Data(repeating: 175, count: 36)
+      XCTAssertNil(camera.read())
+      camera.p[51] = 0.95
+      if returned {
+        camera.patterns[51] = Data(repeating: 100, count: 36)
+        XCTAssertNil(camera.read())
+      } else {
+        camera.now += 3
+      }
+      camera.patterns[51] = Data(repeating: 125, count: 36)
+      camera.p[35] = 0.98
+      camera.patterns[35] = Data(repeating: 175, count: 36)
+      for _ in 0..<4 { XCTAssertNil(camera.read()) }
+    }
+  }
+
   func testOneUncertainSampleAndBriefLossOfLock() throws {
     var camera = try Camera()
     camera.prime()

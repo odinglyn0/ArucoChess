@@ -132,6 +132,7 @@ struct Game {
     var readings = 0
     var pattern = Data()
     var stable = 0
+    var liftedAt = -Double.infinity
     var ready: Bool { readings >= 2 }
   }
 
@@ -160,6 +161,7 @@ struct Game {
       for square in move.squares {
         references[square] = Reference(tone: lastShades[square], readings: 2, pattern: lastPatterns[square])
       }
+      for i in references.indices { references[i].liftedAt = -.infinity }
       clearCandidate()
       status = "Tracking"
     } else {
@@ -180,6 +182,7 @@ struct Game {
     status = reason
     clearCandidate()
     last = -.infinity
+    for i in references.indices { references[i].liftedAt = -.infinity }
   }
 
   mutating func unavailable(_ reason: String, at now: Double) {
@@ -248,6 +251,13 @@ struct Game {
       }
     }
 
+    for i in p.indices where references[i].ready && board[i].hasPrefix(position.side) {
+      if p[i] < 0.2 && differences[i] > 0.08 {
+        references[i].liftedAt = now
+      } else if differences[i] < 0.04 {
+        references[i].liftedAt = -.infinity
+      }
+    }
     let disturbed = p.indices.filter { i in
       guard references[i].ready else { return false }
       let flipped = board[i].isEmpty ? p[i] > 0.8 : p[i] < 0.2
@@ -256,14 +266,20 @@ struct Game {
     var capture = false
     var candidates = legal.filter { move in
       let involved = move.squares
-      guard involved.allSatisfy({
-        references[$0].ready && p[$0] != 0.5 && (patterns[$0].isEmpty || differences[$0] >= 0.055)
-      }) else { return false }
+      let source = differences[move.from]
+      let target = differences[move.to]
       let vacated = p[move.from] < 0.2
       let filled = p[move.to] > 0.8
+      let minimum = vacated && filled && max(source, target) > 0.15 ? 0.04 : 0.055
+      guard involved.allSatisfy({
+        references[$0].ready && p[$0] != 0.5 && (patterns[$0].isEmpty || differences[$0] >= minimum)
+      }) else { return false }
       if !vacated || !filled {
+        let lifted = now - references[move.from].liftedAt < 2.5
+        let arrival = lifted && p[move.to] > 0.9 && source > 0.065 && target > 0.16
+        let strongChange = (vacated || filled) && source > 0.12 && target > 0.12
         guard board[move.to].isEmpty, move.rook == nil, move.removed == nil,
-          vacated || filled, differences[move.from] > 0.12, differences[move.to] > 0.12
+          arrival || strongChange
         else { return false }
       }
       for square in involved {
