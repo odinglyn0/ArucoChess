@@ -443,7 +443,8 @@ struct Game {
   }
 
   func recapture(
-    _ review: inout CaptureReview?, shades: [Double], patterns: [Data], obscured: [Int]
+    _ review: inout CaptureReview?, shades: [Double], patterns: [Data], obscured: [Int],
+    canLearn: Bool = true
   ) -> Game? {
     guard reviewing, !contradicted, !starting, outcome == nil, appearance.count == 64,
       occupancy.count == 64, last.isFinite
@@ -467,7 +468,8 @@ struct Game {
       review = nil
       return nil
     }
-    let reply = line.next.read(occupancy, shades: shades, at: last, patterns: patterns, obscured: obscured)
+    let reply = line.next.read(
+      occupancy, shades: shades, at: last, patterns: patterns, obscured: obscured, canLearn: canLearn)
     review = line
     guard let reply, let move = line.next.legal.first(where: { $0.notation == reply }),
       move.to == line.move.to, occupancy[line.move.from] < 0.12, occupancy[move.from] < 0.12,
@@ -481,7 +483,7 @@ struct Game {
   mutating func read(
     _ p: [Double], shades: [Double], at now: Double,
     patterns: [Data] = Array(repeating: Data(), count: 64), reviewer: Bool = false,
-    obscured: [Int] = []
+    obscured: [Int] = [], canLearn: Bool = true
   ) -> String? {
     guard p.count == 64, shades.count == 64, patterns.count == 64, now.isFinite,
       p.allSatisfy({ (0...1).contains($0) }), shades.allSatisfy({ $0.isFinite })
@@ -519,9 +521,10 @@ struct Game {
       Self.difference(patterns[$0], references[$0].pattern, shift: shift)
     }
     appearance = differences.map { Int(($0 * 100).rounded()) }
-    for i in p.indices where !references[i].ready && !patterns[i].isEmpty && p[i] != 0.5 {
+    for i in p.indices where canLearn && !references[i].ready && !patterns[i].isEmpty && p[i] != 0.5 {
       if references[i].pattern.isEmpty || differences[i] > 0.04 {
         references[i].stable = 0
+        references[i].readings = 0
       }
       references[i].stable += 1
       references[i].pattern = patterns[i]
@@ -529,7 +532,7 @@ struct Game {
       if references[i].stable >= 5 { references[i].readings = 2 }
     }
     for i in p.indices {
-      guard matches.contains(i) else {
+      guard canLearn, matches.contains(i) else {
         references[i].steadyPattern = Data()
         continue
       }

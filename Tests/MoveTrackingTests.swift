@@ -35,6 +35,29 @@ final class MoveTrackingTests: XCTestCase {
     }
   }
 
+  func testPartialGridCanTrackButCannotTeachReferences() throws {
+    var camera = try Camera()
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    func partial() -> String? {
+      camera.now += 0.1
+      return camera.game.read(
+        camera.p, shades: camera.shades, at: camera.now, patterns: camera.patterns, canLearn: false)
+    }
+    for _ in 0..<6 { XCTAssertNil(partial()) }
+    XCTAssertEqual(camera.game.report["status"] as? String, "Checking position")
+    XCTAssertNil(camera.read())
+    camera.patterns = Array(repeating: Data(repeating: 150, count: 36), count: 64)
+    XCTAssertNil(camera.read())
+    XCTAssertEqual(camera.game.report["status"] as? String, "Checking position")
+    XCTAssertNil(camera.read())
+    camera.p[52] = 0.02
+    camera.p[36] = 0.98
+    for i in [52, 36] { camera.patterns[i] = Data(repeating: 70, count: 36) }
+    XCTAssertNil(partial())
+    XCTAssertNil(partial())
+    XCTAssertEqual(partial(), "e2e4")
+  }
+
   func testLocalEvidenceDuringOcclusionAndImmediateReply() throws {
     var camera = try Camera()
     for i in 0..<24 where i != 12 { camera.p[i] = 0.5 }

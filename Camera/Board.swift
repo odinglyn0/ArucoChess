@@ -505,10 +505,11 @@ final class Board {
         result["sampleAgeMs"] = Int((now - time) * 1000)
         result["evidence"] = probabilities.map { Int(($0 * 100).rounded()) }
         if sample["transitional"] as? Bool == true { continue }
+        let canLearn = sample["canLearn"] as? Bool == true
         let obscured = sample["obscured"] as? [Int] ?? []
         let move = game.read(
           probabilities, shades: levels, at: time, patterns: tiles, reviewer: reviewEnabled,
-          obscured: obscured)
+          obscured: obscured, canLearn: canLearn)
         result["appearance"] = game.appearance
         result["texture"] = tiles.map(Game.contrast)
         if game.resetDetected {
@@ -528,7 +529,7 @@ final class Board {
             result["played"] = move
           } catch { game.pause("Could not save move") }
         } else if let next = game.recapture(
-          &captureReview, shades: levels, patterns: tiles, obscured: obscured
+          &captureReview, shades: levels, patterns: tiles, obscured: obscured, canLearn: canLearn
         ) {
           do {
             try save(next)
