@@ -445,7 +445,9 @@ struct BoardModel {
             uv=Mat(gray.rows/2,gray.cols/2,CV_8UC2,CVPixelBufferGetBaseAddressOfPlane(buffer,1),
                    CVPixelBufferGetBytesPerRowOfPlane(buffer,1));
         }
-        result = [self analyze:gray uv:uv settings:settings];
+        NSMutableDictionary *options=[settings mutableCopy];
+        options[@"fullRange"]=@(CVPixelBufferGetPixelFormatType(buffer)==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        result = [self analyze:gray uv:uv settings:options];
     } catch (const cv::Exception &error) {
         result = @{@"problem": [NSString stringWithUTF8String:error.what()]};
     }
@@ -566,7 +568,7 @@ struct BoardModel {
     NSMutableDictionary *output = [@{@"tags": markers, @"grid": grid, @"fit": fit, @"seen": @(src.size())} mutableCopy];
     if ([settings[@"tracking"] boolValue]) {
         bool anchored=mapped && ![fit[@"source"] isEqual:@"optical flow"];
-        _occupancy.update(gray,uv,_board.mesh.pixels,settings,output,anchored);
+        _occupancy.update(raw,uv,_board.mesh.pixels,settings,output,anchored);
     }
     if (ids.empty() && votes[winner-4]) output[@"alternativeFamily"]=@(winner);
     output[@"gain"]=@(_gain);

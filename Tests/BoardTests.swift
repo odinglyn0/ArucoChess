@@ -103,6 +103,20 @@ final class BoardTests: XCTestCase {
     XCTAssertEqual(estimate[8][8][1].doubleValue, grid[8][8][1].doubleValue, accuracy: 3)
   }
 
+  func testLocalGlareNeedsPersistenceAndProtectsShadows() {
+    var meter = HighlightMeter()
+    meter.update(clipped: 0.9, peak: 254, level: 126, reliable: true)
+    XCTAssertEqual(meter.bias, 0)
+    for _ in 0..<4 { meter.update(clipped: 0.9, peak: 254, level: 126, reliable: true) }
+    XCTAssertEqual(meter.bias, -1)
+    for _ in 0..<4 { meter.update(clipped: 0, peak: 145, level: 110, reliable: true) }
+    XCTAssertEqual(meter.bias, -1)
+    for _ in 0..<6 { meter.update(clipped: 0.8, peak: 251, level: 45, reliable: true) }
+    XCTAssertEqual(meter.bias, 0)
+    for _ in 0..<5 { meter.update(clipped: 0.8, peak: 251, level: 135, reliable: false) }
+    XCTAssertEqual(meter.bias, 0)
+  }
+
   func testLowContrastNeedsStableLightAndRecovery() {
     var trigger = ContrastDrop()
     XCTAssertFalse(trigger.trigger(contrast: 18, now: 1, available: false))

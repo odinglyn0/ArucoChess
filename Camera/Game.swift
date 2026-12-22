@@ -353,12 +353,17 @@ struct Game {
     }
   }
 
-  private mutating func checkStart(_ p: [Double], at now: Double, patterns: [Data]) {
+  private mutating func checkStart(_ p: [Double], at now: Double, patterns: [Data], obscured: [Int]) {
     var home = 0
     var centre = 0
     var possible = true
     for i in p.indices {
-      if p[i] == 0.5 { possible = false; break }
+      if p[i] == 0.5 {
+        if obscured.count <= 2 && obscured.contains(i) && (16..<48).contains(i)
+          && position.squares[i].isEmpty { continue }
+        possible = false
+        break
+      }
       let occupied = i < 16 || i >= 48
       let texture = activity[i]
       if occupied {
@@ -421,7 +426,8 @@ struct Game {
 
   mutating func read(
     _ p: [Double], shades: [Double], at now: Double,
-    patterns: [Data] = Array(repeating: Data(), count: 64), reviewer: Bool = false
+    patterns: [Data] = Array(repeating: Data(), count: 64), reviewer: Bool = false,
+    obscured: [Int] = []
   ) -> String? {
     guard p.count == 64, shades.count == 64, patterns.count == 64, now.isFinite,
       p.allSatisfy({ (0...1).contains($0) }), shades.allSatisfy({ $0.isFinite })
@@ -439,7 +445,7 @@ struct Game {
     reviewing = reviewer
     occupancy = p
     activity = patterns.map(Self.contrast)
-    checkStart(p, at: now, patterns: patterns)
+    checkStart(p, at: now, patterns: patterns, obscured: obscured)
     if outcome != nil || resetDetected { return nil }
 
     let board = position.squares

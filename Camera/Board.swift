@@ -494,7 +494,9 @@ final class Board {
         else { continue }
         result["sampleAgeMs"] = Int((now - time) * 1000)
         result["evidence"] = probabilities.map { Int(($0 * 100).rounded()) }
-        let move = game.read(probabilities, shades: levels, at: time, patterns: tiles, reviewer: reviewEnabled)
+        let move = game.read(
+          probabilities, shades: levels, at: time, patterns: tiles, reviewer: reviewEnabled,
+          obscured: sample["obscured"] as? [Int] ?? [])
         result["appearance"] = game.appearance
         result["texture"] = tiles.map(Game.contrast)
         if game.resetDetected {

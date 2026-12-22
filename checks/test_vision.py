@@ -69,6 +69,15 @@ class ReviewTests(unittest.TestCase):
         self.scores[index("h6")] = self.scores[index("f6")]
         self.assertIsNone(recover(self.game, self.scores, texture, baseline, labels))
 
+    def test_glare_is_local_to_move_endpoints(self):
+        for name in ("e4", "d5", "a6"):
+            self.game.update(obscured=[index(name)], options=["e4d5"], proposal="a")
+            expected = "e4d5" if name == "a6" else None
+            self.assertEqual(verdict(self.game, self.scores), expected)
+            self.game.update(options=[], proposal=None, ply=2)
+            self.game["squares"][index("d5")] = "bP"
+            self.assertEqual(recover(self.game, self.scores, [], [], []), expected)
+
     def test_photo_reordering_and_integrity(self):
         photo = Photo("shot")
         photo.key = AESGCM(AESGCM.generate_key(256))

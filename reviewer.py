@@ -66,6 +66,7 @@ class Vision:
         self.references = []
         self.labels = []
         self.textures = []
+        self.obscured = []
         print("dinov2 vit-b/14", device, flush=True, file=sys.stderr)
 
     def features(self, image):
@@ -97,7 +98,8 @@ class Vision:
         core = pixels.reshape(64, side, side)[:, edge:-edge, edge:-edge]
         return np.std(core, axis=(1, 2))
 
-    def learn(self, image, labels):
+    def learn(self, image, labels, obscured=()):
+        self.obscured.extend(len(self.labels) + i for i in obscured)
         self.textures.append(self.texture(image))
         self.references.append(self.features(image))
         self.labels.extend(labels)
@@ -113,6 +115,8 @@ class Vision:
         try:
             gallery = torch.cat(self.references)
             sims = self.features(image) @ gallery.T
+            if self.obscured:
+                sims[:, self.obscured] = -1
         finally:
             if handle is not None:
                 handle.remove()
@@ -130,7 +134,7 @@ class Vision:
                 row[nearest] = min(1.0, row[nearest] + 0.045)
         if explain:
             chosen = [max(columns[best(row)], key=lambda j: sims[i, j]) for i, row in enumerate(rows)]
-            return rows, (tokens, gallery[chosen])
+            return rows, (torch.cat(tokens).cpu(), gallery[chosen])
         return rows, None
 
 
@@ -180,10 +184,15 @@ def lifted(game, scores, move, evidence):
             and matches_colour(scores[dst], game["squares"][src]))
 
 
+def visible(game, move):
+    hidden = game.get("obscured", ())
+    return index(move) not in hidden and index(move[2:]) not in hidden
+
+
 def verdict(game, scores, physical=None, evidence=()):
     supported = []
     for move in game.get("reviewMoves", game["options"]):
-        if move not in game["legal"]:
+        if move not in game["legal"] or not visible(game, move):
             continue
         src, dst = index(move), index(move[2:])
         piece = game["squares"][src]
@@ -230,13 +239,15 @@ def recover(game, scores, texture, baseline, labels, evidence=()):
     if game.get("options") or game.get("proposal") or game.get("review"):
         return
     if all(best(row) == START[i] and row[START[i]] > 0.6 for i, row in enumerate(scores)):
-        if not game.get("start") and (not game["ply"] or game["squares"] != START):
+        if not game.get("obscured") and not game.get("start") and (not game["ply"] or game["squares"] != START):
             return "start"
         return
     if game.get("outcome") or game.get("illegal"):
         return
     choices = []
     for move in game["legal"]:
+        if not visible(game, move):
+            continue
         src, dst = index(move), index(move[2:])
         piece = game["squares"][src]
         victim = game["squares"][dst]
@@ -259,11 +270,13 @@ def recover(game, scores, texture, baseline, labels, evidence=()):
     if choices or not game.get("alternatives"):
         return
     old = game["recent"][-1]
+    if not visible(game, old):
+        return
     src, dst = index(old), index(old[2:])
     if not agrees(scores[src], "", 0.10) or not agrees(scores[dst], "", 0.10):
         return
     piece = game["squares"][dst]
-    matches = [move for move in game["alternatives"] if move[:2] == old[:2]
+    matches = [move for move in game["alternatives"] if move[:2] == old[:2] and visible(game, move)
                and agrees(scores[index(move[2:])], piece, 0.075)]
     if len(matches) == 1:
         return "replace/" + matches[0]
@@ -330,6 +343,11 @@ async def run(model, learn_current):
                     if report["mode"] != "track":
                         renew = 0
                         continue
+                    position = (report.get("latest") or {}).get("recognition") or {}
+                    if not model.references and not learn_current and not (
+                        position.get("start") and position.get("ply") == 0
+                    ):
+                        continue
                     if time.monotonic() >= renew and await send(dict(type="reviewBoard", enabled=True, audit=audit)):
                         renew = time.monotonic() + 14
                 elif message.type == aiohttp.WSMsgType.BINARY:
@@ -342,11 +360,12 @@ async def run(model, learn_current):
         async def process():
             nonlocal audit, votes, recovery
             calibration = None
+            limit = len(model.references) + 3 if learn_current else 3
             previous = None
             printed = 0
             while True:
                 frame = await queue.get()
-                game = frame["recognition"]
+                game = dict(frame["recognition"], obscured=frame.get("obscured", []))
                 if frame.get("reviewReason") == "reacquired":
                     votes, recovery = Votes(), Recovery()
                     print("board reacquired", frame["seq"], flush=True)
@@ -356,11 +375,12 @@ async def run(model, learn_current):
                 if image.size != (400, 400):
                     continue
                 start = time.monotonic()
-                if len(model.references) < 3 and (learn_current or game["start"] and not game["ply"]):
+                if len(model.references) < limit and (learn_current or game["start"] and not game["ply"]):
                     if calibration is None:
                         calibration = game["revision"]
-                    if game["revision"] == calibration and not game.get("proposal"):
-                        await asyncio.to_thread(model.learn, image, game["squares"])
+                    if (game["revision"] == calibration and not game.get("proposal")
+                            and not game.get("illegal") and not game.get("options")):
+                        await asyncio.to_thread(model.learn, image, game["squares"], game["obscured"])
                         print("reference", len(model.references), round((time.monotonic()-start)*1000), "ms")
                         continue
                 if not model.references:
@@ -369,7 +389,7 @@ async def run(model, learn_current):
                 scores, capture = await asyncio.to_thread(model.classify, image, explain)
                 elapsed = round((time.monotonic() - start) * 1000)
                 differences = {square(i): best(row) or "-" for i, row in enumerate(scores)
-                               if best(row) != game["squares"][i]}
+                               if i not in game["obscured"] and best(row) != game["squares"][i]}
                 if previous != game["revision"] or start - printed > (1 if game.get("proposal") else 5):
                     print(frame["seq"], round((time.monotonic()-start)*1000), "ms", game["recent"],
                           game["status"], game.get("options"), "disagreement", differences, flush=True)

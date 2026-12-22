@@ -18,6 +18,8 @@ import {
   ScanLine,
   Smartphone,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import Scene from "./Scene";
 import GradCam, { useGradCam } from "./GradCam";
@@ -469,7 +471,7 @@ function Snapshot({ sid, disabled }) {
       <button disabled={disabled || saving} onClick={capture}>
         <Camera /> {saving ? "Receiving photo…" : "Capture full-resolution photo"}
       </button>
-      <small role="status">{error || "Downloads an unmasked colour photo and sensor data, even in Tags only."}</small>
+      <small role="status">{error || "Downloads an unmasked colour photo and sensor data, in any preview mode."}</small>
     </div>
   );
 }
@@ -487,7 +489,9 @@ function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy })
   const [showHeat, setShowHeat] = useState(true);
   const reviewing = !!frame?.recognition?.reviewEnabled;
   const visible = reviewing && !!image && matched && !blank && !masked;
-  const heat = useGradCam(sid, visible && showHeat, frame);
+  const [inspect, setInspect] = useState(false);
+  const closeUp = visible && inspect;
+  const heat = useGradCam(sid, visible && (showHeat || inspect), frame);
   return (
     <section className="card feed">
       <div className="row">
@@ -495,7 +499,7 @@ function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy })
           <Camera /> Camera preview
         </h3>
         <button
-          disabled={blank}
+          disabled={blank || closeUp}
           className="text"
           onClick={() => setOverlay(!overlay)}
         >
@@ -551,13 +555,32 @@ function Feed({ sid, frame, image, overlay, setOverlay, report, command, busy })
               <span aria-hidden="true" /> Grad-CAM
             </button>
           )}
+          {visible && (
+            <button type="button" className="text" aria-pressed={inspect}
+              title={inspect ? "Back to live camera" : "Inspect the exact board image DINOv2 classified"}
+              onClick={() => setInspect(!inspect)}>
+              {inspect ? <ZoomOut /> : <ZoomIn />} {inspect ? "Live" : "Last scan"}
+            </button>
+          )}
         </div>
+      )}
+      {!!frame?.obscured?.length && (
+        <small className="glare">
+          Glare obscures {frame.obscured.map((i) => "abcdefgh"[i % 8] + (8 - Math.floor(i / 8))).join(", ")}
+          {" · "}Move the light or tilt the camera slightly
+        </small>
       )}
       <div
         className={"screen" + (blank ? " blank" : "")}
         style={{ aspectRatio: w / h }}
       >
-        {!blank && (
+        {closeUp && (heat ? (
+          <div className="scan">
+            <img alt="Last DINOv2 board scan" src={"data:image/jpeg;base64," + heat.jpeg} />
+            {showHeat && <img alt="" className="activation" src={"data:image/png;base64," + heat.png} />}
+          </div>
+        ) : <span>Waiting for a clear board…</span>)}
+        {!blank && !closeUp && (
           <>
             {image && matched ? (
               <img alt="iPhone live camera" src={image} />

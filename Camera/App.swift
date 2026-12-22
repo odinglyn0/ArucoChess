@@ -423,6 +423,26 @@ struct ContrastDrop {
   }
 }
 
+struct HighlightMeter {
+  private(set) var bias: Float = 0
+  private var bright = 0
+  private var clear = 0
+
+  mutating func update(clipped: Double, peak: Double, level: Double, reliable: Bool) {
+    let high = reliable && clipped >= 0.12 && level >= 94
+    bright = high ? bright + 1 : 0
+    let low = !reliable || level < 68 || (clipped < 0.015 && peak < 184)
+    clear = low ? clear + 1 : 0
+    if bright >= 2 {
+      bias = max(-1, bias - 0.5)
+      bright = 0
+    } else if clear >= 5 {
+      bias = min(0, bias + 0.5)
+      clear = 0
+    }
+  }
+}
+
 private final class TorchModulation {
   private let worker = DispatchQueue(label: "chess.light", qos: .userInitiated)
   private var source: DispatchSourceTimer?
@@ -540,6 +560,8 @@ private final class CameraLighting {
     ]
   }
 
+  private var localHighlights = HighlightMeter()
+  var previewLift: Double { Double(max(0, -localHighlights.bias)) }
   private var metered = -Double.infinity
   private var power = 0
   private var weak = 0
@@ -559,10 +581,15 @@ private final class CameraLighting {
     weak = poor ? min(5, weak + 1) : 0
     let thermal = ProcessInfo.processInfo.thermalState
     let hot = thermal == .serious || thermal == .critical
+    let clipped = observation["boardGlare"] as? Double ?? 0
+    let reliable = acquired && !moving && edges >= 55 && (observation["seen"] as? Int ?? 0) >= 3
+    localHighlights.update(
+      clipped: clipped, peak: observation["peakLuma"] as? Double ?? 0,
+      level: observation["boardLuma"] as? Double ?? level, reliable: reliable)
     var next = power
     if hot {
       next = 0
-    } else if glare > 0.10 || level > 160 {
+    } else if glare > 0.10 || level > 160 || clipped >= 0.12 || localHighlights.bias < 0 {
       next = max(0, power - 8)
     } else if contrast < 28 && weak >= 2 && glare < 0.025 && level < 126 && power < 30 {
       next = min(30, power + 10)
@@ -573,8 +600,9 @@ private final class CameraLighting {
     } else if !poor && level > 125 && contrast > 36 {
       next = max(0, power - 4)
     }
-    let highlights = glare > 0.10 || level > 180 || (ev < 0 && (glare > 0.03 || level > 92))
-    let bias: Float = highlights ? -0.65 : level < 75 && !moving ? 0.5 : 0
+    let highlights = glare > 0.10 || level > 180 || (ev < 0 && (glare > 0.03 || level > 152))
+    let sceneBias: Float = highlights ? -0.65 : level < 75 && !moving ? 0.5 : 0
+    let bias = localHighlights.bias < 0 ? min(localHighlights.bias, sceneBias) : sceneBias
     var changed = false
     if next != power, next == 0 || lamp?.isTorchAvailable == true {
       do {
@@ -634,6 +662,7 @@ private final class CameraLighting {
     weak = 0
     ev = 0
     metered = -.infinity
+    localHighlights = HighlightMeter()
   }
 }
 
@@ -1356,7 +1385,10 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     packet.append(10)
     if config.video {
       var input = CIImage(cvPixelBuffer: buffer)
-      if let gain = meta["gain"] as? Double, gain > 1.025 {
+      if lighting.previewLift > 0, let level = meta["brightness"] as? Double {
+        let stops = min(3.8, lighting.previewLift * 1.65, 2.15 * log2(max(1, 134 / max(1, level))))
+        input = input.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: stops])
+      } else if let gain = meta["gain"] as? Double, gain > 1.025 {
         input = input.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: min(1.25, gain)])
       }
       let scale = min(1.0, CGFloat(config.width) / input.extent.width)

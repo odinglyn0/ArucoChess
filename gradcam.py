@@ -54,13 +54,13 @@ class Overlay:
     def ready(self):
         return bool(self.clients)
 
-    def compute(self, tokens, targets):
+    def compute(self, tokens, targets, obscured):
         import numpy as np
         from PIL import Image
 
         torch = self.vision.torch
         with torch.enable_grad():
-            x = torch.cat(tokens).to("cpu", torch.float32).detach().requires_grad_()
+            x = tokens.float().detach().requires_grad_()
             cls = self.norm(self.block(x))[:, 0]
             raw, enhanced = torch.nn.functional.normalize(cls).chunk(2)
             descriptors = torch.nn.functional.normalize(torch.cat((raw, enhanced), dim=1))
@@ -70,6 +70,8 @@ class Overlay:
             maps = (x.detach()[:, -64:] * weights).sum(dim=-1).relu()
             maps = sum(maps.chunk(2)).reshape(64, 8, 8)
             maps = maps / maps.amax(dim=(1, 2), keepdim=True).clamp_min(1e-10)
+            if obscured:
+                maps[obscured] = 0
             heat = maps.view(8, 8, 8, 8).permute(0, 2, 1, 3).reshape(64, 64).numpy()
         palette = [[28, 72, 222, 0], [24, 178, 255, 54], [75, 235, 190, 113],
                    [255, 210, 62, 168], [255, 76, 44, 217]]
@@ -95,7 +97,7 @@ class Overlay:
     async def publish(self, frame, capture, elapsed):
         try:
             start = time.monotonic()
-            png = await asyncio.to_thread(self.compute, *capture)
+            png = await asyncio.to_thread(self.compute, *capture, frame.get("obscured", []))
             payload = dict(seq=frame["seq"], revision=frame["recognition"]["revision"], png=png,
                            inferenceMs=elapsed, camMs=round((time.monotonic() - start) * 1000))
             await asyncio.gather(*(client.send_json(payload) for client in list(self.clients)),

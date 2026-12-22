@@ -2,6 +2,20 @@ import React, { useEffect, useRef, useState } from "react";
 
 export function useGradCam(sid, enabled, frame) {
   const [map, setMap] = useState(null);
+  const recent = useRef([]);
+  useEffect(() => {
+    if (!enabled || frame.paused || frame.gridHeld) {
+      recent.current = [];
+      setMap(null);
+      return;
+    }
+    if (frame.reviewCrop) {
+      recent.current.push({ sid, seq: frame.seq, jpeg: frame.reviewCrop });
+    }
+    recent.current = recent.current.filter((item) =>
+      item.sid === sid && item.seq <= frame.seq && frame.seq - item.seq < 2500
+    ).slice(-16);
+  }, [sid, enabled, frame]);
   useEffect(() => {
     if (!enabled || !sid) return;
     let closed = false, socket, retry, expiry;
@@ -10,7 +24,9 @@ export function useGradCam(sid, enabled, frame) {
       socket.onmessage = ({ data }) => {
         if (closed) return;
         const result = JSON.parse(data);
-        setMap({ ...result, sid });
+        const source = recent.current.find((item) => item.sid === sid && item.seq === result.seq);
+        if (!source) return;
+        setMap({ ...result, sid, jpeg: source.jpeg });
         clearTimeout(expiry);
         expiry = setTimeout(() => setMap(null), 2500);
       };

@@ -6,6 +6,7 @@ struct Occupancy {
         double time=0;
         NSString *stream=nil;
         uint64_t visible=0;
+        NSArray *obscured=nil;
     };
 
     struct Worker {
@@ -64,7 +65,7 @@ struct Occupancy {
                     }
                 }
             }
-            return @{@"time":@(frame.time),@"stream":frame.stream,@"occupied":occupied,@"tone":tones,@"patterns":patterns};
+            return @{@"time":@(frame.time),@"stream":frame.stream,@"occupied":occupied,@"tone":tones,@"patterns":patterns,@"obscured":frame.obscured};
         }
 
         void run() {
@@ -128,6 +129,47 @@ struct Occupancy {
         Mat warp=getPerspectiveTransform(corners,dst);
         Mat y,rgb;
         warpPerspective(gray,y,warp,cv::Size(500,500));
+        bool allVisible=visible==UINT64_MAX;
+        bool full=[settings[@"fullRange"] boolValue];
+        if (!uv.empty() && !full) y.convertTo(y,CV_8U,255.0/219,-16*255.0/219);
+        double worst=0, peak=0;
+        NSMutableArray *obscured=[NSMutableArray array];
+        for (int i=0;i<64;i++) {
+            if (!(visible & (uint64_t(1)<<i))) continue;
+            Mat centre=y(cv::Rect(60+50*(i%8),60+50*(i/8),30,30));
+            double clipped=countNonZero(centre>=247)/900.0;
+            worst=std::max(worst,clipped);
+            peak=std::max(peak,mean(centre)[0]);
+            if (clipped>=0.35) {
+                visible &= ~(uint64_t(1)<<i);
+                [obscured addObject:@(i)];
+            }
+        }
+        output[@"boardGlare"]=@(worst);
+        output[@"peakLuma"]=@(peak);
+        output[@"obscured"]=obscured;
+        double level=mean(y(cv::Rect(50,50,400,400)))[0];
+        output[@"boardLuma"]=@(level);
+        if (allVisible && level<107) {
+            Mat light;
+            blur(y,light,cv::Size(101,101),cv::Point(-1,-1),BORDER_REFLECT);
+            double gain=std::min(3.8,110/std::max(1.0,level));
+            Mat lut(256,256,CV_8U);
+            for (int local=0;local<256;local++) {
+                double veil=std::max(0.0,local-level-18);
+                double scale=std::min(gain,110/std::max(1.0,local-18.0-0.65*veil));
+                for (int v=0;v<256;v++) {
+                    double diffuse=std::max(0.0,v-0.65*veil)*scale;
+                    double tone=diffuse<=185 ? diffuse : 185+70*(diffuse-185)/(70+diffuse-185);
+                    lut.at<uchar>(local,v)=saturate_cast<uchar>(tone);
+                }
+            }
+            for (int row=0;row<y.rows;row++) {
+                uchar *pixels=y.ptr<uchar>(row);
+                const uchar *base=light.ptr<uchar>(row);
+                for (int x=0;x<y.cols;x++) pixels[x]=lut.at<uchar>(base[x],pixels[x]);
+            }
+        }
         if (uv.empty()) cvtColor(y,rgb,COLOR_GRAY2RGB);
         else {
             Mat colour;
@@ -135,9 +177,11 @@ struct Occupancy {
             for (auto &p:dst) p*=0.5;
             warpPerspective(uv,colour,getPerspectiveTransform(corners,dst),cv::Size(250,250),
                             INTER_LINEAR,BORDER_CONSTANT,cv::Scalar(128,128));
+            y.convertTo(y,CV_8U,219.0/255,16);
+            if (full) colour.convertTo(colour,CV_8U,224.0/255,128*(1-224.0/255));
             cvtColorTwoPlane(y,colour,rgb,COLOR_YUV2RGB_NV12);
         }
-        if (visible==UINT64_MAX && [settings[@"reviewCrop"] boolValue]) {
+        if (allVisible && [settings[@"reviewCrop"] boolValue]) {
             Mat board;
             cvtColor(rgb(cv::Rect(50,50,400,400)),board,COLOR_RGB2BGR);
             std::vector<uchar> jpeg;
@@ -145,7 +189,7 @@ struct Occupancy {
                 output[@"reviewCrop"]=[[NSData dataWithBytes:jpeg.data() length:jpeg.size()] base64EncodedStringWithOptions:0];
         }
         std::lock_guard<std::mutex> lock(state->guard);
-        state->waiting=Frame{std::move(rgb),now,stream,visible};
+        state->waiting=Frame{std::move(rgb),now,stream,visible,obscured};
         if (state->busy) return;
         state->busy=true;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{

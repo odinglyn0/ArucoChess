@@ -827,7 +827,12 @@ pre {
   }
 }
 .review {
+  flex-wrap: wrap;
+  gap: 4px;
   margin-top: 10px;
+}
+.review small {
+  margin-right: auto;
 }
 .review button span {
   width: 30px;
@@ -849,4 +854,19 @@ pre {
   height: 512px;
   max-width: none;
   transform-origin: 0 0;
+}
+
+.scan {
+  position: absolute;
+  height: 100%;
+  aspect-ratio: 1;
+  max-width: 100%;
+}
+.scan .activation {
+  opacity: 0.6;
+}
+.glare {
+  display: block;
+  margin-top: 6px;
+  color: #88510c;
 }

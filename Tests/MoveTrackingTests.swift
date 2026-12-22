@@ -252,6 +252,17 @@ final class MoveTrackingTests: XCTestCase {
     }
   }
 
+  func testGlareDoesNotSuppressUnrelatedStartEvidence() throws {
+    for index in [16, 52] {
+      var camera = try Camera()
+      camera.p[index] = 0.5
+      for frame in 1...12 {
+        _ = camera.game.read(camera.p, shades: camera.shades, at: Double(frame) * 0.1, obscured: [index])
+      }
+      XCTAssertEqual(camera.game.report["start"] as? Bool, index == 16)
+    }
+  }
+
   func testReviewRequiresCurrentCandidateAndFreshEvidence() throws {
     var camera = try Camera(["e2e4", "d7d5"])
     camera.reviewer = true
