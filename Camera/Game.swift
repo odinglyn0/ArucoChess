@@ -173,6 +173,7 @@ struct Game {
   private struct Reference {
     var tone = 0.0
     var readings = 0
+    var matched = false
     var pattern = Data()
     var stable = 0
     var liftedAt = -Double.infinity
@@ -229,7 +230,9 @@ struct Game {
     revision = UUID().uuidString
     if confirmed && pending.contains(where: { $0.notation == name }) {
       for square in move.squares {
-        references[square] = Reference(tone: lastShades[square], readings: 2, pattern: lastPatterns[square])
+        let matched = position.squares[square].isEmpty ? occupancy[square] < 0.2 : occupancy[square] > 0.8
+        references[square] = Reference(
+          tone: lastShades[square], readings: 2, matched: matched, pattern: lastPatterns[square])
       }
       for i in references.indices { references[i].liftedAt = -.infinity }
       clearCandidate()
@@ -453,7 +456,7 @@ struct Game {
       return nil
     }
     if confirmed, pending.count == 1, let move = pending.first, !position.squares[move.to].isEmpty,
-      occupancy[move.from] < 0.12, appearance[move.from] >= 8, appearance[move.to] >= 15 {
+      occupancy[move.from] < 0.12, appearance[move.from] >= 2, appearance[move.to] >= 15 {
       if review?.revision != revision || review?.move.notation != move.notation {
         var next = self
         guard (try? next.play(move.notation)) != nil else { return nil }
@@ -463,7 +466,7 @@ struct Game {
       return nil
     }
     guard var line = review, line.revision == revision, last >= line.time, last - line.time < 8,
-      occupancy[line.move.from] == 0.5 || appearance[line.move.from] >= 6
+      occupancy[line.move.from] == 0.5 || appearance[line.move.from] >= 2
     else {
       review = nil
       return nil
@@ -525,6 +528,7 @@ struct Game {
       if references[i].pattern.isEmpty || differences[i] > 0.04 {
         references[i].stable = 0
         references[i].readings = 0
+        references[i].matched = false
       }
       references[i].stable += 1
       references[i].pattern = patterns[i]
@@ -536,6 +540,7 @@ struct Game {
         references[i].steadyPattern = Data()
         continue
       }
+      references[i].matched = true
       if !references[i].ready {
         references[i].tone = shades[i]
         references[i].pattern = patterns[i]
@@ -568,7 +573,9 @@ struct Game {
       let target = differences[move.to]
       let vacated = p[move.from] < 0.2
       let filled = p[move.to] > 0.8
-      let minimum = vacated && filled && max(source, target) > 0.15 ? 0.04 : 0.055
+      let transition = vacated && filled && references[move.from].matched
+        && (!board[move.to].isEmpty || references[move.to].matched)
+      let minimum = transition ? 0.02 : 0.055
       guard involved.allSatisfy({
         references[$0].ready && p[$0] != 0.5 && (patterns[$0].isEmpty || differences[$0] >= minimum)
       }) else { return false }
@@ -673,10 +680,10 @@ struct Game {
     if reviewing && (p[first.from] >= 0.2 || p[first.to] <= 0.8) { needsReview = true }
     if confirmed && needsReview && (reviewing || !reviewMessage.isEmpty) {
       let delta = shades[first.to] - references[first.to].tone - shift
-      let strongCapture = !board[first.to].isEmpty && activity[first.to] >= 105
+      let strongCapture = !board[first.to].isEmpty && (activity[first.to] >= 105 || p[first.to] > 0.9)
         && differences[first.to] >= 0.17 && (position.side == "w" ? delta : -delta) >= 0.12
       let strongArrival = board[first.to].isEmpty && p[first.to] > 0.9 && differences[first.to] > 0.12
-      let clear = names.count == 1 && p[first.from] < 0.12 && differences[first.from] >= 0.05
+      let clear = names.count == 1 && p[first.from] < 0.12 && differences[first.from] >= 0.02
         && (strongCapture || strongArrival) && differences.filter { $0 > 0.12 }.count <= 5
       localVotes = clear ? localVotes + 1 : 0
       if now - since >= 1.5 && localVotes >= 4 && !contradicted {

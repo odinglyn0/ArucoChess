@@ -36,7 +36,7 @@ final class MoveTrackingTests: XCTestCase {
   }
 
   func testPartialGridCanTrackButCannotTeachReferences() throws {
-    var camera = try Camera()
+    var camera = try Camera(["g1f3", "g8f6"])
     camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
     func partial() -> String? {
       camera.now += 0.1
@@ -330,6 +330,40 @@ final class MoveTrackingTests: XCTestCase {
     XCTAssertEqual(camera.game.report["resolve"] as? Bool, true)
     let id = try XCTUnwrap(camera.game.report["proposal"] as? String)
     XCTAssertEqual(try camera.game.review(id, move: "e4d5", at: camera.now), "e4d5")
+  }
+
+  func testLowContrastPawnAndQueenTransitions() throws {
+    var camera = try Camera()
+    camera.reviewer = true
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[52] = 0.02
+    camera.p[36] = 0.98
+    for i in [52, 36] { camera.patterns[i] = Data(repeating: 113, count: 36) }
+    try camera.confirm("e2e4")
+    camera.p[11] = 0.03
+    camera.p[27] = 0.98
+    camera.patterns[11] = Data(repeating: 143, count: 36)
+    camera.patterns[27] = Data(repeating: 61, count: 36)
+    camera.shades[27] = 0.28
+    try camera.confirm("d7d5")
+    camera.p[36] = 0.03
+    camera.patterns[36] = Data(repeating: 100, count: 36)
+    camera.patterns[27] = Data(repeating: 124, count: 36)
+    camera.shades[27] = 0.53
+    for move in ["e4d5", "d8d5"] {
+      var detected: String?
+      for _ in 0..<12 {
+        detected = camera.read(after: 0.17)
+        if detected != nil { break }
+      }
+      XCTAssertEqual(detected, move)
+      try camera.game.play(try XCTUnwrap(detected))
+      camera.p[3] = 0.04
+      camera.patterns[3] = Data(repeating: 108, count: 36)
+      camera.patterns[27] = Data(repeating: 58, count: 36)
+      camera.shades[27] = 0.27
+    }
   }
 
   func testPendingCaptureAndRecaptureAreSavedTogether() throws {
