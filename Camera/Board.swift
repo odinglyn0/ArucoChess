@@ -403,6 +403,7 @@ final class Board {
           let levels = sample["tone"] as? [Double], let time = sample["time"] as? Double
         else { continue }
         result["sampleAgeMs"] = Int((now - time) * 1000)
+        result["evidence"] = probabilities.map { Int(($0 * 100).rounded()) }
         if let move = game.read(probabilities, shades: levels, at: time) {
           do {
             var next = game
