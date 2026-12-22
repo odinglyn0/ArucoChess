@@ -66,6 +66,15 @@ class ReviewTests(unittest.TestCase):
         self.scores = [{"": 0.99, "wP": 0.5} for _ in range(64)]
         self.scores[index("d5")] = {"": 0.3, "wP": 0.9, "bP": 0.65}
 
+    def test_drop_queued_verdict_after_move_or_loss_of_lock(self):
+        command = dict(revision="1", proposal="a", seq=100)
+        frame = dict(recognition=dict(self.game, reviewEnabled=True), seq=400)
+        self.assertTrue(reviewer.current(command, frame))
+        self.assertFalse(reviewer.current(command, dict(frame, paused="Hold steady")))
+        self.assertFalse(reviewer.current(command, dict(frame, seq=1300)))
+        self.assertFalse(reviewer.current(dict(command, revision="2"), frame))
+        self.assertFalse(reviewer.current(dict(command, proposal="b"), frame))
+
     def test_requires_consensus_for_same_revision(self):
         votes = Votes()
         self.assertIsNone(votes.update(self.game, self.scores, 1))

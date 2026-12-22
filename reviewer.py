@@ -351,6 +351,14 @@ class Recovery:
             return dict(answer, start=True) if choice == "start" else dict(answer, move=choice)
 
 
+def current(command, frame):
+    game = frame.get("recognition") or {}
+    return (command["revision"] == game.get("revision")
+            and command.get("proposal") == game.get("proposal")
+            and game.get("reviewEnabled") and not frame.get("paused")
+            and not frame.get("gridHeld") and frame["seq"] - command["seq"] < 1200)
+
+
 async def tracking(ws):
     async for message in ws:
         if message.type == aiohttp.WSMsgType.TEXT:
@@ -395,11 +403,14 @@ async def review_session(model, learn_current, client, ws, state):
             return False
 
     outgoing = asyncio.Queue(maxsize=1)
+    latest = {}
     renew = 0
     last_request = -float("inf")
 
     async def submit():
         nonlocal renew, last_request
+        sent = None
+        sent_at = -float("inf")
         while True:
             command = await outgoing.get()
             if command["type"] == "reviewBoard":
@@ -408,16 +419,20 @@ async def review_session(model, learn_current, client, ws, state):
                 if await send(command):
                     renew = last_request + 14
                 continue
+            key = (command["revision"], command.get("proposal"), command.get("move"), command.get("start"))
+            if key == sent and time.monotonic() - sent_at < 1.2:
+                continue
             deadline = time.monotonic() + 0.8
-            while outgoing.empty() and time.monotonic() < deadline:
+            while outgoing.empty() and time.monotonic() < deadline and current(command, latest):
                 if await send(command):
+                    sent, sent_at = key, time.monotonic()
                     print(command["type"], command.get("move", "start" if command.get("start") else "inconclusive"),
                           flush=True)
                     break
                 await asyncio.sleep(0.08)
 
     async def listen():
-        nonlocal state, renew
+        nonlocal state, renew, latest
         while True:
             if state.get("phase") == "live":
                 if state["sid"] != sid or state["report"]["mode"] != "track":
@@ -433,6 +448,7 @@ async def review_session(model, learn_current, client, ws, state):
                 state = message.json()
             elif message.type == aiohttp.WSMsgType.BINARY and state.get("phase") == "live":
                 frame = json.loads(message.data.split(b"\n", 1)[0])
+                latest = frame
                 game = frame.get("recognition") or {}
                 if game.get("reviewEnabled") is False and time.monotonic() - last_request >= 1.5:
                     renew = 0
