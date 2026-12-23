@@ -102,24 +102,65 @@ struct BoardSpeech {
     guard enabled else { return nil }
     let reason = code.hasPrefix(side) ? "Illegal move." : "Wrong turn."
     let turn = side == "w" ? "White to move." : "Black to move."
-    return reason + " Return the " + piece + " to " + origin + ". " + turn
+    var instruction = reason + " Return the " + piece + " to " + origin + ". "
+    if let victim = report["restorePiece"] as? String, let kind = victim.last,
+      let captured = Self.pieces[kind], let name = report["restoreAt"] as? String,
+      let square = Self.square(name[...]) {
+      instruction += "Restore the captured " + captured + " on " + square + ". "
+    }
+    return instruction + turn
+  }
+}
+
+private final class Announcer: NSObject, AVSpeechSynthesizerDelegate {
+  private let speech = AVSpeechSynthesizer()
+  private var speakingWarning = false
+  var event: (String) -> Void = { _ in }
+
+  override init() {
+    super.init()
+    speech.delegate = self
+  }
+
+  func say(_ text: String, warning: Bool) {
+    if warning || speakingWarning { speech.stopSpeaking(at: .immediate) }
+    speakingWarning = warning
+    let phrase = AVSpeechUtterance(string: text)
+    phrase.voice = AVSpeechSynthesisVoice(language: "en-GB")
+    speech.speak(phrase)
+  }
+
+  func stop() {
+    speech.stopSpeaking(at: .immediate)
+    speakingWarning = false
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+    event("speech started · " + utterance.speechString)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+    event("speech finished · " + utterance.speechString)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+    event("speech cancelled · " + utterance.speechString)
   }
 }
 
 final class MediaFeedback {
   private var commentary = BoardSpeech()
-  private lazy var speech = AVSpeechSynthesizer()
-  private var speakingWarning = false
+  private lazy var announcer = Announcer()
+  var speechEvent: (String) -> Void = { _ in }
 
   func announce(_ report: [String: Any], played: String?, enabled: Bool, at now: Double) {
     guard let text = commentary.update(report, played: played, enabled: enabled, at: now) else { return }
     let warning = report["illegal"] != nil
+    let event = speechEvent
+    event("speech queued · " + text)
     DispatchQueue.main.async {
-      if warning || self.speakingWarning { self.speech.stopSpeaking(at: .immediate) }
-      self.speakingWarning = warning
-      let phrase = AVSpeechUtterance(string: text)
-      phrase.voice = AVSpeechSynthesisVoice(language: "en-GB")
-      self.speech.speak(phrase)
+      self.announcer.event = event
+      self.announcer.say(text, warning: warning)
     }
   }
 
@@ -221,7 +262,7 @@ final class MediaFeedback {
 
   func stop() {
     commentary = BoardSpeech()
-    DispatchQueue.main.async { self.speech.stopSpeaking(at: .immediate) }
+    DispatchQueue.main.async { self.announcer.stop() }
     guard active else { return }
     status.stop()
     player.stop()

@@ -168,7 +168,7 @@ struct Game {
     starting && !moves.isEmpty && position.squares.map(\.isEmpty) != Position().squares.map(\.isEmpty)
   }
   private var verifiedPlacement: Move? {
-    placements.values.first(where: { $0.verified })?.move
+    placements.values.first(where: { $0.verified && $0.count >= 4 && last - $0.since >= 0.55 })?.move
   }
 
   private var illegal: String? {
@@ -178,7 +178,7 @@ struct Game {
   }
 
   var checkingPlacement: Bool {
-    reviewing && pending.isEmpty && !placements.isEmpty && illegal == nil
+    reviewing && pending.isEmpty && !placements.isEmpty && !placements.values.contains(where: { $0.verified })
   }
   private var key: String {
     let passing = legal.contains { $0.removed != nil } ? position.passing : nil
@@ -318,6 +318,10 @@ struct Game {
       result["illegal"] = illegal
       result["returnTo"] = Move.name(move.from)
       result["returnPiece"] = position.squares[move.from]
+      if !position.squares[move.to].isEmpty {
+        result["restorePiece"] = position.squares[move.to]
+        result["restoreAt"] = Move.name(move.to)
+      }
     }
     if checkingPlacement {
       result["placements"] = placements.values.map { ["id": $0.id, "move": $0.move.notation] }
@@ -431,14 +435,16 @@ struct Game {
     placements.removeAll()
   }
 
-  private mutating func checkPlacement(_ changed: [Int], at now: Double) {
-    guard reviewing, (2...5).contains(changed.count) else {
+  private mutating func checkPlacement(_ changed: [Int], captures: [Int], at now: Double) {
+    guard reviewing, !changed.isEmpty, changed.count <= 5, captures.count <= 5 else {
       clearPlacement()
       return
     }
+    let empty = changed.filter { position.squares[$0].isEmpty }
     var next = [String: Placement]()
     for from in changed where !position.squares[from].isEmpty {
-      for to in changed where position.squares[to].isEmpty {
+      let victims = captures.filter { position.squares[$0].first != position.squares[from].first }
+      for to in empty + victims {
         guard !legal.contains(where: { $0.from == from && $0.to == to }) else { continue }
         let move = Move(from: from, to: to)
         var candidate = placements[move.notation] ?? Placement(move: move, since: now)
@@ -452,7 +458,7 @@ struct Game {
   mutating func confirmPlacement(_ request: [String: String], frames: [Int], at now: Double) throws {
     guard checkingPlacement, let move = request["move"], let candidate = placements[move],
       outcome == nil, request["id"] == candidate.id,
-      candidate.count >= 4, last - candidate.since >= 0.55, now >= last, now - last < 0.6,
+      now >= last, now - last < 0.6,
       frames.count == 3, frames[0] < frames[1], frames[1] < frames[2],
       frames[0] >= Int(candidate.since * 1000), now - Double(frames[0]) / 1000 < 2.5,
       Double(frames[2]) / 1000 <= now, now - Double(frames[2]) / 1000 < 1.8
@@ -602,13 +608,24 @@ struct Game {
       let flipped = board[i].isEmpty ? p[i] > 0.8 : p[i] < 0.2
       return flipped && (patterns[i].isEmpty || differences[i] > 0.065)
     }
+    if !canLearn && disturbed.count > 5 && appearance.filter({ $0 >= 12 }).count > 10 {
+      pause("Checking board alignment")
+      return nil
+    }
+    let captures = reviewing && !disturbed.isEmpty ? p.indices.filter { i in
+      guard !board[i].isEmpty, references[i].ready, p[i] > 0.8, differences[i] >= 0.15,
+        !obscured.contains(i) else { return false }
+      let delta = shades[i] - references[i].tone - shift
+      return board[i].hasPrefix("w") ? delta <= -0.09 : delta >= 0.09
+    } : []
     if reviewing, let move = verifiedPlacement, p[move.from] < 0.4, p[move.to] > 0.6,
-      !obscured.contains(move.from), !obscured.contains(move.to) {
+      !obscured.contains(move.from), !obscured.contains(move.to),
+      board[move.to].isEmpty || differences[move.to] > 0.1 {
       clearCandidate()
       status = "Tracking"
       return nil
     }
-    checkPlacement(disturbed.filter { !obscured.contains($0) }, at: now)
+    checkPlacement(disturbed.filter { !obscured.contains($0) }, captures: captures, at: now)
     var capture = false
     var candidates = legal.filter { move in
       let involved = move.squares

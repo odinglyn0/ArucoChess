@@ -288,14 +288,19 @@ def supported_placement(game, scores, evidence, placement):
         return False
     src, dst = index(move), index(move[2:])
     piece = game["squares"][src]
-    if (not piece or game["squares"][dst] or evidence[src] >= 20 or evidence[dst] <= 80
+    if (not piece or evidence[src] >= 20 or evidence[dst] <= 80
             or not agrees(scores[src], "", 0.075)):
         return False
     row = scores[dst]
+    changes = game.get("appearance", ())
+    victim = game["squares"][dst]
+    if victim:
+        if (victim[0] == piece[0] or len(changes) != 64 or changes[src] < 7 or changes[dst] < 15
+                or evidence[src] >= 10 or evidence[dst] <= 90):
+            return False
     if matches_colour(row, piece):
         return True
-    changes = game.get("appearance", ())
-    if (len(changes) != 64 or changes[src] < 12 or changes[dst] < 7
+    if (len(changes) != 64 or max(changes[src], changes[dst]) < 12 or min(changes[src], changes[dst]) < 7
             or evidence[src] >= 10 or evidence[dst] <= 90):
         return False
     colour = max((v for k, v in row.items() if k.startswith(piece[0])), default=-1)
@@ -465,7 +470,8 @@ async def review_session(model, learn_current, client, ws, state):
                 continue
             key = (command["revision"], command.get("proposal"), command.get("move"),
                    command.get("start"), command.get("placement"))
-            if key == sent and time.monotonic() - sent_at < 1.2:
+            retry = 0.4 if command.get("placement") else 1.2
+            if key == sent and time.monotonic() - sent_at < retry:
                 continue
             deadline = time.monotonic() + 0.8
             while outgoing.empty() and time.monotonic() < deadline and current(command, latest):
@@ -518,6 +524,7 @@ async def review_session(model, learn_current, client, ws, state):
         limit = len(model.references) + 3 if learn_current else 3
         previous = None
         printed = 0
+        intervals = []
         while True:
             frame = await queue.get()
             game = dict(frame["recognition"], obscured=frame.get("obscured", []))
@@ -550,6 +557,12 @@ async def review_session(model, learn_current, client, ws, state):
                 print(frame["seq"], round((time.monotonic()-start)*1000), "ms", game["recent"],
                       game["status"], game.get("options"), "disagreement", differences, flush=True)
                 previous, printed = game["revision"], start
+            if audit and frame["seq"] > audit:
+                intervals.append(frame["seq"] - audit)
+                if len(intervals) == 60:
+                    ordered = sorted(intervals)
+                    print("scan intervals ms", "median", ordered[30], "p95", ordered[56], "max", ordered[-1])
+                    intervals.clear()
             audit = frame["seq"]
             physical = model.texture(image), model.textures[0], model.labels[:64]
             evidence = frame.get("evidence", ()) if frame.get("sampleAgeMs", 999) < 400 else ()

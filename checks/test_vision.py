@@ -146,6 +146,24 @@ class ReviewTests(unittest.TestCase):
             evidence[dst] = 85
             self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
 
+    def test_wrong_turn_capture_requires_evidence_of_replacement(self):
+        placement = dict(id="one", move="a6a5")
+        game = dict(self.game, placements=[placement], appearance=[0] * 64)
+        src, dst = index("a6"), index("a5")
+        game["squares"][src], game["squares"][dst] = "bR", "wP"
+        evidence = [50] * 64
+        evidence[src], evidence[dst] = 3, 98
+        self.scores[src] = {"": 0.82, "bR": 0.60}
+        self.scores[dst] = {"": 0.56, "bR": 0.72, "wP": 0.65}
+        self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
+        game["appearance"][src], game["appearance"][dst] = 9, 20
+        self.assertEqual(reviewer.verified_placement(game, self.scores, evidence), placement)
+        self.scores[dst]["wP"] = 0.9
+        self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
+        self.scores[dst]["wP"] = 0.65
+        game["legal"] = ["a6a5"]
+        self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
+
     def test_legal_recovery_precedes_a_warning(self):
         game = dict(self.game, proposal=None, options=[], placements=[dict(id="one", move="e4d5")])
         evidence = [1] * 64

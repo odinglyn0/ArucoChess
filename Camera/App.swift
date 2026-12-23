@@ -1123,6 +1123,9 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   private func connect(_ pair: Pair, ticket: ResumeTicket? = nil) {
     let link = Link(pair, queue: self.queue, ticket: ticket)
     self.link = link
+    audio.speechEvent = { [weak self] message in
+      self?.queue.async { [weak self] in self?.trace(message) }
+    }
     self.motion.deviceMotionUpdateInterval = 1.0 / 60
     self.motion.startDeviceMotionUpdates()
     board?.onCorner = { [weak self] slot, id in
@@ -1359,6 +1362,9 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       log(change)
     }
     if let report = meta["recognition"] as? [String: Any] {
+      if report["placements"] != nil || report["proposal"] != nil && report["review"] == nil {
+        link.expediteReview()
+      }
       let played = meta["played"] as? String
       audio.announce(report, played: played, enabled: config.sound != false, at: frame.timestamp)
       if let move = played {
@@ -1374,6 +1380,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     meta["frameCount"] = count
     meta["feed"] = config.video ? feed.rawValue : "blank"
     meta["detectionMs"] = detectionMs
+    meta["heat"] = ProcessInfo.processInfo.thermalState.rawValue
     let fit = meta["fit"] as? [String: Any] ?? [:]
     let source = fit["source"] as? String ?? "searching"
     let edges = fit["segments"] as? Int ?? 0

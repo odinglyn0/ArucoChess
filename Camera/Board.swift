@@ -442,7 +442,7 @@ final class Board {
     let small = widths.min() ?? 20
     tuned.minPixels = small < 28 ? 8 : 9
     tuned.refine = !hot || small < 32
-    tuned.fps = hot ? 6 : [8, 10, 15, 15, 30][budget]
+    tuned.fps = hot ? 6 : [reviewEnabled && ms < 85 && rtt < 150 ? 10 : 8, 10, 15, 15, 30][budget]
     tuned.width = [480, 640, 960, 1280, 1600][budget]
     tuned.mbps = [1.0, 2.0, 4.0, 6.0, 9.0][budget]
     tuned.quality = [50, 62, 74, 82, 90][budget]
@@ -467,11 +467,13 @@ final class Board {
     var parameters = settings.detector.merging(motion) { _, new in new }
     parameters["time"] = now
     parameters["fastSearch"] = fastSearch
+    let heat = ProcessInfo.processInfo.thermalState
+    parameters["conservePower"] = heat == .serious || heat == .critical
     parameters["tracking"] = mode == "track"
     parameters["stream"] = stream
     if reviewEnabled {
       parameters["reviewEnabled"] = true
-      if now >= nextCrop { parameters["reviewCrop"] = true }
+      if now + 0.002 >= nextCrop { parameters["reviewCrop"] = true }
     }
     var result = detector.observe(buffer, settings: parameters)
     fastSearch = mode == "track" && settings.fps <= 10 && (result["seen"] as? Int ?? 0) >= 3
@@ -568,14 +570,11 @@ final class Board {
         previousChanges = changes
         let waiting = game.checkingPlacement || report["proposal"] != nil && report["review"] == nil
         let urgent = waiting || report["illegal"] != nil || game.uncertain
-        let interval = waiting || now < burstUntil ? 0.15 : urgent ? 0.45 : 1.0
         if result["reviewCrop"] != nil {
           result["reviewReason"] = reacquiring ? "reacquired" : urgent ? "uncertain" : "periodic"
-          sharedFrames = Array(sharedFrames.suffix(15)) + [Int(now * 1000)]
-          nextCrop = now + interval
+          sharedFrames = Array(sharedFrames.suffix(25)) + [Int(now * 1000)]
+          nextCrop = nextCrop > now - 0.1 ? nextCrop + 0.1 : now + 0.1
           reacquiring = false
-        } else if urgent || now < burstUntil {
-          nextCrop = min(nextCrop, now + 0.09)
         }
       }
       report["reviewEnabled"] = reviewEnabled

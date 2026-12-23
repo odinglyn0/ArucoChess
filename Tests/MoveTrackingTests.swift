@@ -314,6 +314,81 @@ final class MoveTrackingTests: XCTestCase {
     }
   }
 
+  func testFastReviewerCanFinishBeforeStabilityWithoutAnotherRoundTrip() throws {
+    for restore in [true, false] {
+      var camera = try Camera()
+      camera.reviewer = true
+      camera.prime()
+      camera.p[12] = 0.02
+      camera.p[28] = 0.98
+      for _ in 0..<3 { XCTAssertNil(camera.read(after: 0.1)) }
+      let request = try XCTUnwrap((camera.game.report["placements"] as? [[String: String]])?.first)
+      let now = camera.now
+      let seq = Int(now * 1000)
+      let frames = [seq - 180, seq - 80, seq]
+      try camera.game.confirmPlacement(request, frames: frames, at: now)
+      XCTAssertNil(camera.game.report["illegal"])
+      XCTAssertNil(camera.game.report["placements"])
+      if restore {
+        camera.p[12] = 0.98
+        camera.p[28] = 0.02
+      }
+      for _ in 0..<3 {
+        XCTAssertNil(camera.read(after: 0.1))
+        XCTAssertNil(camera.game.report["illegal"])
+      }
+      XCTAssertNil(camera.read(after: 0.1))
+      XCTAssertEqual(camera.game.report["illegal"] as? String, restore ? nil : "Wrong turn · e7 → e5")
+      XCTAssertTrue(camera.game.moves.isEmpty)
+    }
+  }
+
+  func testWrongTurnCaptureRestoresBothPieces() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.reviewer = true
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[27] = 0.03
+    camera.patterns[27] = Data(repeating: 125, count: 36)
+    camera.patterns[36] = Data(repeating: 45, count: 36)
+    for _ in 0..<5 { XCTAssertNil(camera.read(after: 0.15)) }
+    XCTAssertNil(camera.game.report["placements"])
+    camera.shades[36] = 0.3
+    for _ in 0..<6 { XCTAssertNil(camera.read(after: 0.15)) }
+    let request = try XCTUnwrap((camera.game.report["placements"] as? [[String: String]])?.first)
+    XCTAssertEqual(request["move"], "d5e4")
+    let now = camera.now
+    let seq = Int(now * 1000)
+    try camera.game.confirmPlacement(request, frames: [seq - 400, seq - 200, seq], at: now)
+    var speech = BoardSpeech()
+    XCTAssertEqual(speech.update(camera.game.report, enabled: true, at: now),
+      "Wrong turn. Return the pawn to dee five. Restore the captured pawn on ee four. White to move.")
+    camera.p[27] = 0.97
+    camera.patterns[27] = Data(repeating: 100, count: 36)
+    camera.patterns[36] = camera.patterns[27]
+    camera.shades[36] = 0.5
+    XCTAssertNil(camera.read())
+    XCTAssertNil(camera.game.report["illegal"])
+    XCTAssertEqual(camera.game.moves, ["e2e4", "d7d5"])
+  }
+
+  func testPartialGridRejectsWidespreadChanges() throws {
+    var camera = try Camera(["e2e4", "d7d5"])
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    for i in [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 60] {
+      camera.p[i] = 0.03
+      camera.patterns[i] = Data(repeating: 150, count: 36)
+    }
+    camera.p[52] = 0.97
+    camera.patterns[52] = Data(repeating: 114, count: 36)
+    for t in 1...8 {
+      XCTAssertNil(camera.game.read(camera.p, shades: camera.shades, at: Double(t),
+        patterns: camera.patterns, reviewer: true, canLearn: false))
+    }
+    XCTAssertEqual(camera.game.report["status"] as? String, "Checking board alignment")
+  }
+
   func testIsolatedGlareDoesNotRequestCorrectionOrMaskAnotherPlacement() throws {
     var camera = try Camera(["c2c3", "a7a5"])
     camera.reviewer = true
