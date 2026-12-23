@@ -295,14 +295,14 @@ def supported_placement(game, scores, evidence, placement):
     if matches_colour(row, piece):
         return True
     changes = game.get("appearance", ())
-    if (len(changes) != 64 or min(changes[src], changes[dst]) < 12
+    if (len(changes) != 64 or changes[src] < 12 or changes[dst] < 7
             or evidence[src] >= 10 or evidence[dst] <= 90):
         return False
     colour = max((v for k, v in row.items() if k.startswith(piece[0])), default=-1)
     other = max((v for k, v in row.items() if k and not k.startswith(piece[0])), default=-1)
     contrast = game.get("contrastPieces", {}).get(dst)
-    return (colour >= 0.60 and colour > row[""] + 0.06
-            and (colour > other + 0.06 or contrast == piece[0] and colour >= other - 0.04))
+    return (colour >= 0.60 and colour > row[""] + 0.035
+            and (colour > other + 0.025 or contrast == piece[0] and colour >= other - 0.08))
 
 
 def verified_placement(game, scores, evidence):

@@ -126,6 +126,26 @@ class ReviewTests(unittest.TestCase):
             self.scores[dst]["bB" if piece == "wP" else "wB"] = 0.88
             self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
 
+    def test_quieter_arrival_still_requires_a_visible_piece(self):
+        for move, piece, lookalike, source, target in [
+            ("a8a4", "bR", "bB", 14, 11), ("a3a2", "wP", "wB", 23, 7)
+        ]:
+            src, dst = index(move), index(move[2:])
+            placement = dict(id="one", move=move)
+            game = dict(self.game, placements=[placement], appearance=[0] * 64)
+            game["squares"][src] = piece
+            game["appearance"][src], game["appearance"][dst] = source, target
+            evidence = [50] * 64
+            evidence[src], evidence[dst] = 3, 97
+            self.scores[src] = {"": 0.86, piece: 0.62}
+            self.scores[dst] = {"": 0.55, lookalike: 0.72, piece: 0.58}
+            self.assertEqual(reviewer.verified_placement(game, self.scores, evidence), placement)
+            self.scores[dst][""] = 0.71
+            self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
+            self.scores[dst][""] = 0.55
+            evidence[dst] = 85
+            self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
+
     def test_legal_recovery_precedes_a_warning(self):
         game = dict(self.game, proposal=None, options=[], placements=[dict(id="one", move="e4d5")])
         evidence = [1] * 64
