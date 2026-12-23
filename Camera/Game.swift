@@ -592,7 +592,9 @@ struct Game {
       let flipped = board[i].isEmpty ? p[i] > 0.8 : p[i] < 0.2
       return flipped && (patterns[i].isEmpty || differences[i] > 0.065)
     }
-    checkPlacement(disturbed.contains(where: obscured.contains) ? [] : disturbed, at: now)
+    let visible = disturbed.filter { !obscured.contains($0) }
+    let displacement = visible.count > 2 ? visible.filter { appearance[$0] >= 12 } : visible
+    checkPlacement(displacement, at: now)
     var capture = false
     var candidates = legal.filter { move in
       let involved = move.squares
@@ -666,7 +668,9 @@ struct Game {
       clearCandidate()
       if capture {
         status = "Waiting for capture evidence"
-      } else if legal.contains(where: { disturbed.contains($0.from) }) {
+      } else if legal.contains(where: {
+        disturbed.contains($0.from) && (disturbed.contains($0.to) || differences[$0.to] >= 0.055)
+      }) {
         status = "Waiting for a legal move"
       } else {
         status = legal.contains { $0.squares.allSatisfy { references[$0].ready } }

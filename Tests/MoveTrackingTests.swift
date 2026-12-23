@@ -314,6 +314,25 @@ final class MoveTrackingTests: XCTestCase {
     }
   }
 
+  func testIsolatedGlareDoesNotRequestCorrectionOrMaskAnotherPlacement() throws {
+    var camera = try Camera(["c2c3", "a7a5"])
+    camera.reviewer = true
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[42] = 0.03
+    camera.patterns[42] = Data(repeating: 125, count: 36)
+    for _ in 0..<14 { XCTAssertNil(camera.read(after: 0.16)) }
+    XCTAssertNil(camera.game.report["resolve"])
+    XCTAssertNil(camera.game.report["placement"])
+    camera.p[55] = 0.03
+    camera.p[37] = 0.97
+    for i in [55, 37] { camera.patterns[i] = Data(repeating: 170, count: 36) }
+    for _ in 0..<6 { XCTAssertNil(camera.read(after: 0.16)) }
+    let request = try XCTUnwrap(camera.game.report["placement"] as? [String: String])
+    XCTAssertEqual(request["move"], "h2f4")
+    XCTAssertNil(camera.game.report["illegal"])
+  }
+
   func testWarningSpeechFiresOnceAndRespectsMute() {
     var speech = WarningSpeech()
     let report = ["illegal": "Wrong turn · e7 → e5", "turn": "w"]
