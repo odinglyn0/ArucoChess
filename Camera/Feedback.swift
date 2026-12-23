@@ -61,35 +61,62 @@ struct BitrateAlert {
   }
 }
 
-struct WarningSpeech {
+struct BoardSpeech {
   private var last: String?
   private var lastSeen = -Double.infinity
+  private static let pieces: [Character: String] = [
+    "P": "pawn", "N": "knight", "B": "bishop", "R": "rook", "Q": "queen", "K": "king",
+  ]
 
-  mutating func update(_ report: [String: Any], enabled: Bool, at now: Double) -> String? {
+  private static func square(_ name: Substring) -> String? {
+    let files = ["ay", "bee", "see", "dee", "ee", "eff", "gee", "aitch"]
+    let ranks = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+    guard name.count == 2, let file = name.first?.asciiValue, (97...104).contains(file),
+      let rank = name.last?.wholeNumberValue, (1...8).contains(rank) else { return nil }
+    return files[Int(file) - 97] + " " + ranks[rank - 1]
+  }
+
+  private static func move(_ name: Substring) -> String? {
+    guard (4...5).contains(name.count), let from = square(name.prefix(2)),
+      let to = square(name.dropFirst(2).prefix(2)) else { return nil }
+    let path = from + " to " + to
+    if name.count == 5, let promotion = name.uppercased().last, let piece = pieces[promotion] {
+      return path + ", promoting to " + piece + "."
+    }
+    return path + "."
+  }
+
+  mutating func update(_ report: [String: Any], played: String? = nil, enabled: Bool, at now: Double) -> String? {
     guard let warning = report["illegal"] as? String else {
-      if now - lastSeen > 1.2 { last = nil }
-      return nil
+      if now - lastSeen > 1.2 || played != nil { last = nil }
+      guard enabled, let played else { return nil }
+      let moves = played.split(separator: " ").compactMap(Self.move)
+      return moves.isEmpty ? nil : moves.joined(separator: " ")
     }
     lastSeen = now
     let key = (report["revision"] as? String ?? "") + warning
-    guard key != last else { return nil }
+    guard key != last, let name = report["returnTo"] as? String, let origin = Self.square(name[...]),
+      let code = report["returnPiece"] as? String, let kind = code.last, let piece = Self.pieces[kind],
+      let side = report["turn"] as? String else { return nil }
     last = key
     guard enabled else { return nil }
-    if warning.hasPrefix("Wrong turn") {
-      return report["turn"] as? String == "w" ? "Wrong turn. White to move." : "Wrong turn. Black to move."
-    }
-    return "Illegal move."
+    let reason = code.hasPrefix(side) ? "Illegal move." : "Wrong turn."
+    let turn = side == "w" ? "White to move." : "Black to move."
+    return reason + " Return the " + piece + " to " + origin + ". " + turn
   }
 }
 
 final class MediaFeedback {
-  private var warnings = WarningSpeech()
+  private var commentary = BoardSpeech()
   private lazy var speech = AVSpeechSynthesizer()
+  private var speakingWarning = false
 
-  func announce(_ report: [String: Any], enabled: Bool, at now: Double) {
-    guard let text = warnings.update(report, enabled: enabled, at: now) else { return }
+  func announce(_ report: [String: Any], played: String?, enabled: Bool, at now: Double) {
+    guard let text = commentary.update(report, played: played, enabled: enabled, at: now) else { return }
+    let warning = report["illegal"] != nil
     DispatchQueue.main.async {
-      self.speech.stopSpeaking(at: .immediate)
+      if warning || self.speakingWarning { self.speech.stopSpeaking(at: .immediate) }
+      self.speakingWarning = warning
       let phrase = AVSpeechUtterance(string: text)
       phrase.voice = AVSpeechSynthesisVoice(language: "en-GB")
       self.speech.speak(phrase)
@@ -193,7 +220,7 @@ final class MediaFeedback {
   }
 
   func stop() {
-    warnings = WarningSpeech()
+    commentary = BoardSpeech()
     DispatchQueue.main.async { self.speech.stopSpeaking(at: .immediate) }
     guard active else { return }
     status.stop()

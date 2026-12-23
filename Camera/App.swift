@@ -1359,10 +1359,10 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       log(change)
     }
     if let report = meta["recognition"] as? [String: Any] {
-      audio.announce(report, enabled: config.sound != false, at: frame.timestamp)
-      if let move = meta["played"] as? String {
+      let played = meta["played"] as? String
+      audio.announce(report, played: played, enabled: config.sound != false, at: frame.timestamp)
+      if let move = played {
         log((meta["verified"] as? Bool == true ? "vision verified " : "confirmed ") + move)
-        try? audio.play(.beep)
       }
       if let age = meta["sampleAgeMs"] as? Int {
         trace("occupancy · \(age) ms old · ply \(report["ply"] ?? 0) · \(report["status"] ?? "?")")

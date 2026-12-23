@@ -338,17 +338,61 @@ final class MoveTrackingTests: XCTestCase {
     XCTAssertNil(camera.game.report["illegal"])
   }
 
+  func testDisplacedPawnCannotBeRecordedFromAnotherSquare() throws {
+    var camera = try Camera()
+    camera.reviewer = true
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    camera.prime()
+    camera.p[55] = 0.02
+    camera.p[37] = 0.96
+    camera.p[53] = 0.11
+    camera.patterns[55] = Data(repeating: 145, count: 36)
+    camera.patterns[37] = Data(repeating: 166, count: 36)
+    camera.patterns[53] = Data(repeating: 106, count: 36)
+    for _ in 0..<6 { XCTAssertNil(camera.read(after: 0.16)) }
+    let request = try XCTUnwrap((camera.game.report["placements"] as? [[String: String]])?.first)
+    let now = camera.now
+    let seq = Int(now * 1000)
+    try camera.game.confirmPlacement(request, frames: [seq - 400, seq - 200, seq], at: now)
+    camera.patterns[53] = Data(repeating: 121, count: 36)
+    for _ in 0..<10 { XCTAssertNil(camera.read(after: 0.16)) }
+    XCTAssertEqual(camera.game.report["illegal"] as? String, "Illegal move · h2 → f4")
+    var speech = BoardSpeech()
+    XCTAssertEqual(speech.update(camera.game.report, enabled: true, at: camera.now),
+      "Illegal move. Return the pawn to aitch two. White to move.")
+    camera.p[55] = 0.98
+    camera.p[37] = 0.02
+    camera.p[53] = 0.98
+    camera.patterns = Array(repeating: Data(repeating: 100, count: 36), count: 64)
+    XCTAssertNil(camera.read())
+    XCTAssertNil(camera.game.report["illegal"])
+    camera.p[52] = 0.01
+    camera.p[36] = 0.98
+    for i in [52, 36] { camera.patterns[i] = Data(repeating: 145, count: 36) }
+    try camera.confirm("e2e4")
+  }
+
   func testWarningSpeechFiresOnceAndRespectsMute() {
-    var speech = WarningSpeech()
-    let report = ["illegal": "Wrong turn · e7 → e5", "turn": "w"]
+    var speech = BoardSpeech()
+    let report = ["illegal": "Wrong turn · e7 → e5", "turn": "w", "returnTo": "e7", "returnPiece": "bP"]
+    let prompt = "Wrong turn. Return the pawn to ee seven. White to move."
     XCTAssertNil(speech.update(["status": "Checking position"], enabled: true, at: 0))
-    XCTAssertEqual(speech.update(report, enabled: true, at: 1), "Wrong turn. White to move.")
+    XCTAssertEqual(speech.update(report, enabled: true, at: 1), prompt)
     XCTAssertNil(speech.update(report, enabled: true, at: 4))
     XCTAssertNil(speech.update([:], enabled: true, at: 4.1))
     XCTAssertNil(speech.update(report, enabled: true, at: 4.3))
     XCTAssertNil(speech.update([:], enabled: true, at: 6))
-    XCTAssertEqual(speech.update(report, enabled: true, at: 7), "Wrong turn. White to move.")
-    XCTAssertNil(speech.update(["illegal": "Illegal move"], enabled: false, at: 8))
+    XCTAssertEqual(speech.update(report, enabled: true, at: 7), prompt)
+    let illegal = ["illegal": "Illegal move · f6 → f5", "turn": "b", "returnTo": "f6", "returnPiece": "bN"]
+    XCTAssertNil(speech.update(illegal, enabled: false, at: 8))
+    XCTAssertNil(speech.update([:], played: "e2e4", enabled: false, at: 9))
+    XCTAssertEqual(speech.update([:], played: "e2e4", enabled: true, at: 10), "ee two to ee four.")
+    XCTAssertEqual(speech.update(illegal, enabled: true, at: 11),
+      "Illegal move. Return the knight to eff six. Black to move.")
+    XCTAssertEqual(speech.update([:], played: "e4d5 d8d5", enabled: true, at: 12),
+      "ee four to dee five. dee eight to dee five.")
+    XCTAssertEqual(speech.update([:], played: "a7a8q", enabled: true, at: 13),
+      "ay seven to ay eight, promoting to queen.")
   }
 
   func testGlareDoesNotSuppressUnrelatedStartEvidence() throws {

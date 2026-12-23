@@ -167,9 +167,12 @@ struct Game {
   var resetDetected: Bool {
     starting && !moves.isEmpty && position.squares.map(\.isEmpty) != Position().squares.map(\.isEmpty)
   }
+  private var verifiedPlacement: Move? {
+    placements.values.first(where: { $0.verified })?.move
+  }
+
   private var illegal: String? {
-    guard let placement = placements.values.first(where: { $0.verified }) else { return nil }
-    let move = placement.move
+    guard let move = verifiedPlacement else { return nil }
     let reason = position.squares[move.from].hasPrefix(position.side) ? "Illegal move" : "Wrong turn"
     return reason + " · " + Move.name(move.from) + " → " + Move.name(move.to)
   }
@@ -311,7 +314,11 @@ struct Game {
       result["status"] = "Unclear move · confirm or correct"
     }
     if let outcome { result["outcome"] = outcome }
-    if let illegal { result["illegal"] = illegal }
+    if let illegal, let move = verifiedPlacement {
+      result["illegal"] = illegal
+      result["returnTo"] = Move.name(move.from)
+      result["returnPiece"] = position.squares[move.from]
+    }
     if checkingPlacement {
       result["placements"] = placements.values.map { ["id": $0.id, "move": $0.move.notation] }
       if result["resolve"] == nil { result["status"] = "Checking position" }
@@ -595,6 +602,12 @@ struct Game {
       let flipped = board[i].isEmpty ? p[i] > 0.8 : p[i] < 0.2
       return flipped && (patterns[i].isEmpty || differences[i] > 0.065)
     }
+    if reviewing, let move = verifiedPlacement, p[move.from] < 0.4, p[move.to] > 0.6,
+      !obscured.contains(move.from), !obscured.contains(move.to) {
+      clearCandidate()
+      status = "Tracking"
+      return nil
+    }
     checkPlacement(disturbed.filter { !obscured.contains($0) }, at: now)
     var capture = false
     var candidates = legal.filter { move in
@@ -605,6 +618,9 @@ struct Game {
       let filled = p[move.to] > 0.8
       let transition = vacated && filled && references[move.from].matched
         && (!board[move.to].isEmpty || references[move.to].matched)
+      if source < 0.065 && placements.values.contains(where: {
+        $0.move.to == move.to && differences[$0.move.from] >= 0.12
+      }) { return false }
       let minimum = transition ? 0.02 : 0.055
       guard involved.allSatisfy({
         references[$0].ready && p[$0] != 0.5 && (patterns[$0].isEmpty || differences[$0] >= minimum)
