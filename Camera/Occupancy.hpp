@@ -8,6 +8,7 @@ struct Occupancy {
         uint64_t visible=0;
         NSArray *obscured=nil;
         bool transitional=false;
+        bool canLearn=false;
     };
 
     struct Worker {
@@ -66,7 +67,7 @@ struct Occupancy {
                     }
                 }
             }
-            return @{@"time":@(frame.time),@"stream":frame.stream,@"occupied":occupied,@"tone":tones,@"patterns":patterns,@"obscured":frame.obscured,@"transitional":@(frame.transitional)};
+            return @{@"time":@(frame.time),@"stream":frame.stream,@"occupied":occupied,@"tone":tones,@"patterns":patterns,@"obscured":frame.obscured,@"transitional":@(frame.transitional),@"canLearn":@(frame.canLearn)};
         }
 
         void run() {
@@ -266,7 +267,8 @@ struct Occupancy {
                 output[@"reviewCrop"]=[[NSData dataWithBytes:jpeg.data() length:jpeg.size()] base64EncodedStringWithOptions:0];
         }
         std::lock_guard<std::mutex> lock(state->guard);
-        state->waiting=Frame{std::move(rgb),now,stream,visible,obscured,[output[@"exposureTransition"] boolValue]!=NO};
+        state->waiting=Frame{std::move(rgb),now,stream,visible,obscured,[output[@"exposureTransition"] boolValue]!=NO,
+                             [output[@"seen"] intValue]>=3};
         if (state->busy) return;
         state->busy=true;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{

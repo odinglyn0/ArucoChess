@@ -187,12 +187,21 @@ final class Link {
     client.finishTasksAndInvalidate()
   }
 
+  private var scheduledPulse: DispatchWorkItem?
+
+  func expediteReview() {
+    guard let scheduledPulse else { return }
+    scheduledPulse.cancel()
+    pulse()
+  }
+
   private func pulse() {
+    scheduledPulse = nil
     guard active else { return }
     var state = report()
     state["error"] = failure
     rpc("pulse", ["token": token, "ack": revision, "observation": state]) { [self] result in
-      var delay = self.expectingReview() ? 0.18 : 0.65
+      var delay = self.expectingReview() ? 0.08 : 0.65
       if let row = result as? [String: Any] {
         self.lastSuccess = Date()
         if !self.authenticated {
@@ -231,7 +240,9 @@ final class Link {
         self.lastHeartbeat = Date()
         self.push("heartbeat", topic: "phoenix", payload: [:])
       }
-      self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.pulse() }
+      let next = DispatchWorkItem { [weak self] in self?.pulse() }
+      if delay > 0.1 { self.scheduledPulse = next }
+      self.queue.asyncAfter(deadline: .now() + delay, execute: next)
     }
   }
 

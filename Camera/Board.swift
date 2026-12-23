@@ -206,10 +206,11 @@ final class Board {
   private var burstUntil = 0.0
   private var previousChanges = Set<Int>()
   var expectingReview: Bool {
-    reviewEnabled && ProcessInfo.processInfo.systemUptime < burstUntil
+    reviewEnabled && (game.checkingPlacement || ProcessInfo.processInfo.systemUptime < burstUntil)
   }
   private var fastSearch = false
   private var serverMove: String?
+  private var captureReview: Game.CaptureReview?
   var reviewEnabled: Bool {
     mode == "track" && ProcessInfo.processInfo.systemUptime < reviewUntil
   }
@@ -275,6 +276,7 @@ final class Board {
     reviewUntil = -.infinity
     sharedFrames.removeAll()
     serverMove = nil
+    captureReview = nil
     stream = UUID().uuidString
     history = TagHistory()
     game.pause("Looking for board")
@@ -291,6 +293,7 @@ final class Board {
     library = copy
     alternatives.removeAll()
     sharedFrames.removeAll()
+    captureReview = nil
     game = next
   }
 
@@ -327,6 +330,7 @@ final class Board {
       guard mode == "track", let enabled = cmd["enabled"] as? Bool
       else { throw BoardError.invalid }
       if !enabled || !reviewEnabled {
+        game.clearPlacement()
         sharedFrames.removeAll()
         nextCrop = 0
       }
@@ -334,6 +338,13 @@ final class Board {
         lastAudit = Double(seq) / 1000
       }
       reviewUntil = enabled ? ProcessInfo.processInfo.systemUptime + 25 : -.infinity
+    case "reviewWarning":
+      guard reviewEnabled, cmd["revision"] as? String == game.revision,
+        let request = cmd["placement"] as? [String: String],
+        let seq = cmd["seq"] as? Int, let frames = cmd["frames"] as? [Int],
+        frames.last == seq, frames.allSatisfy(sharedFrames.contains)
+      else { throw BoardError.stale }
+      try game.confirmPlacement(request, frames: frames, at: ProcessInfo.processInfo.systemUptime)
     case "reviewPosition":
       guard reviewEnabled, cmd["revision"] as? String == game.revision,
         let seq = cmd["seq"] as? Int, sharedFrames.contains(seq),
@@ -371,6 +382,8 @@ final class Board {
         try save(next)
         serverMove = name
         stream = UUID().uuidString
+      } else if cmd["conflict"] as? Bool == true {
+        captureReview = nil
       }
     case "undo", "newGame", "move":
       guard mode == "track", cmd["revision"] as? String == game.revision else {
@@ -429,14 +442,13 @@ final class Board {
     let small = widths.min() ?? 20
     tuned.minPixels = small < 28 ? 8 : 9
     tuned.refine = !hot || small < 32
-    tuned.fps = hot ? 6 : [8, 10, 15, 15, 30][budget]
+    tuned.fps = hot ? 6 : [reviewEnabled && ms < 85 && rtt < 150 ? 10 : 8, 10, 15, 15, 30][budget]
     tuned.width = [480, 640, 960, 1280, 1600][budget]
     tuned.mbps = [1.0, 2.0, 4.0, 6.0, 9.0][budget]
     tuned.quality = [50, 62, 74, 82, 90][budget]
     tuned.stableFrames = max(
       2, Int((Double(tuned.fps) * (moving || lowLight ? 0.26 : 0.17)).rounded()))
     tuned.holdMs = moving ? 250 : min(900, max(450, 4000 / tuned.fps + (lowLight ? 180 : 0)))
-    tuned.sound = true
     guard tuned != library.settings else { return nil }
     library.settings = tuned
     return
@@ -455,11 +467,13 @@ final class Board {
     var parameters = settings.detector.merging(motion) { _, new in new }
     parameters["time"] = now
     parameters["fastSearch"] = fastSearch
+    let heat = ProcessInfo.processInfo.thermalState
+    parameters["conservePower"] = heat == .serious || heat == .critical
     parameters["tracking"] = mode == "track"
     parameters["stream"] = stream
     if reviewEnabled {
       parameters["reviewEnabled"] = true
-      if now >= nextCrop { parameters["reviewCrop"] = true }
+      if now + 0.002 >= nextCrop { parameters["reviewCrop"] = true }
     }
     var result = detector.observe(buffer, settings: parameters)
     fastSearch = mode == "track" && settings.fps <= 10 && (result["seen"] as? Int ?? 0) >= 3
@@ -500,9 +514,11 @@ final class Board {
         result["sampleAgeMs"] = Int((now - time) * 1000)
         result["evidence"] = probabilities.map { Int(($0 * 100).rounded()) }
         if sample["transitional"] as? Bool == true { continue }
+        let canLearn = sample["canLearn"] as? Bool == true
+        let obscured = sample["obscured"] as? [Int] ?? []
         let move = game.read(
           probabilities, shades: levels, at: time, patterns: tiles, reviewer: reviewEnabled,
-          obscured: sample["obscured"] as? [Int] ?? [])
+          obscured: obscured, canLearn: canLearn)
         result["appearance"] = game.appearance
         result["texture"] = tiles.map(Game.contrast)
         if game.resetDetected {
@@ -521,6 +537,14 @@ final class Board {
             correctionUntil = now + 8
             result["played"] = move
           } catch { game.pause("Could not save move") }
+        } else if let next = game.recapture(
+          &captureReview, shades: levels, patterns: tiles, obscured: obscured, canLearn: canLearn
+        ) {
+          do {
+            try save(next)
+            stream = UUID().uuidString
+            result["played"] = next.moves.suffix(2).joined(separator: " ")
+          } catch { game.pause("Could not save move") }
         }
       }
       if let reason = result["paused"] as? String {
@@ -528,10 +552,11 @@ final class Board {
       } else if result["fit"] == nil {
         game.unavailable("Looking for board", at: now)
       }
-      var report = game.report
       let fit = result["fit"] as? [String: Any]
       let usable = result["paused"] == nil && (result["seen"] as? Int ?? 0) >= 3
         && (fit?["segments"] as? Int ?? 0) >= 55 && (fit?["cells"] as? Int ?? 0) >= 6
+      if !usable || !reviewEnabled { game.clearPlacement() }
+      var report = game.report
       if !usable {
         reacquiring = true
         nextCrop = 0
@@ -543,16 +568,13 @@ final class Board {
           burstUntil = now + 1.6
         }
         previousChanges = changes
-        let urgent = report["proposal"] != nil || report["illegal"] != nil || game.uncertain
-        let waiting = report["proposal"] != nil && report["review"] == nil
-        let interval = waiting || now < burstUntil ? 0.15 : urgent ? 0.45 : 1.0
+        let waiting = game.checkingPlacement || report["proposal"] != nil && report["review"] == nil
+        let urgent = waiting || report["illegal"] != nil || game.uncertain
         if result["reviewCrop"] != nil {
           result["reviewReason"] = reacquiring ? "reacquired" : urgent ? "uncertain" : "periodic"
-          sharedFrames = Array(sharedFrames.suffix(15)) + [Int(now * 1000)]
-          nextCrop = now + interval
+          sharedFrames = Array(sharedFrames.suffix(25)) + [Int(now * 1000)]
+          nextCrop = nextCrop > now - 0.1 ? nextCrop + 0.1 : now + 0.1
           reacquiring = false
-        } else if urgent || now < burstUntil {
-          nextCrop = min(nextCrop, now + 0.09)
         }
       }
       report["reviewEnabled"] = reviewEnabled

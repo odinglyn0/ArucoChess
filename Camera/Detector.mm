@@ -307,7 +307,8 @@ struct BoardModel {
                 Mat input = gray.clone();
                 Points anchors = centres, pixels = points;
                 state->running = true;
-                nextScan = now + (reference.empty() ? 0.5 : 1.6);
+                bool steady = continuous && !moved && [settings[@"conservePower"] boolValue];
+                nextScan = now + (steady ? 3.0 : reference.empty() ? 0.5 : 1.6);
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                     Points measured;
                     try {

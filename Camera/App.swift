@@ -1123,6 +1123,9 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
   private func connect(_ pair: Pair, ticket: ResumeTicket? = nil) {
     let link = Link(pair, queue: self.queue, ticket: ticket)
     self.link = link
+    audio.speechEvent = { [weak self] message in
+      self?.queue.async { [weak self] in self?.trace(message) }
+    }
     self.motion.deviceMotionUpdateInterval = 1.0 / 60
     self.motion.startDeviceMotionUpdates()
     board?.onCorner = { [weak self] slot, id in
@@ -1191,7 +1194,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         self?.log("feed · " + name)
         return
       }
-      if ["reviewBoard", "reviewResult", "reviewPosition"].contains(command["type"] as? String ?? "") {
+      if ["reviewBoard", "reviewResult", "reviewPosition", "reviewWarning"].contains(command["type"] as? String ?? "") {
         let active = self?.board?.reviewEnabled
         try self?.board?.command(command)
         if active != self?.board?.reviewEnabled {
@@ -1359,9 +1362,13 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       log(change)
     }
     if let report = meta["recognition"] as? [String: Any] {
-      if let move = meta["played"] as? String {
+      if report["placements"] != nil || report["proposal"] != nil && report["review"] == nil {
+        link.expediteReview()
+      }
+      let played = meta["played"] as? String
+      audio.announce(report, played: played, enabled: config.sound != false, at: frame.timestamp)
+      if let move = played {
         log((meta["verified"] as? Bool == true ? "vision verified " : "confirmed ") + move)
-        try? audio.play(.beep)
       }
       if let age = meta["sampleAgeMs"] as? Int {
         trace("occupancy · \(age) ms old · ply \(report["ply"] ?? 0) · \(report["status"] ?? "?")")
@@ -1373,6 +1380,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
     meta["frameCount"] = count
     meta["feed"] = config.video ? feed.rawValue : "blank"
     meta["detectionMs"] = detectionMs
+    meta["heat"] = ProcessInfo.processInfo.thermalState.rawValue
     let fit = meta["fit"] as? [String: Any] ?? [:]
     let source = fit["source"] as? String ?? "searching"
     let edges = fit["segments"] as? Int ?? 0

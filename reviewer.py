@@ -257,7 +257,7 @@ class Votes:
         if not key[1]:
             return
         self.votes.append(verdict(game, scores, physical, evidence))
-        self.votes = self.votes[-6:]
+        self.votes = self.votes[-3:]
         moves = game.get("reviewMoves", game["options"])
         self.conflicts.append(any(
             not visible(game, move)
@@ -265,19 +265,57 @@ class Votes:
             or agrees(scores[index(move[2:])], game["squares"][index(move[2:])], 0.1)
             for move in moves if move in game["legal"]
         ))
-        self.conflicts = self.conflicts[-6:]
+        self.conflicts = self.conflicts[-3:]
         if not game.get("reviewReady", True):
             return
         choice = self.votes[-1]
         answer = dict(type="reviewResult", revision=key[0], proposal=key[1], seq=seq)
         if len(self.votes) >= 2 and choice and choice == self.votes[-2]:
             return dict(answer, move=choice)
-        if len(self.votes) >= 6 and not game.get("review"):
+        if len(self.votes) >= 3 and not game.get("review"):
             return dict(answer, conflict=sum(self.conflicts) >= 3)
 
 
 START = ([f"b{p}" for p in "RNBQKBNR"] + ["bP"] * 8 + [""] * 32
          + ["wP"] * 8 + [f"w{p}" for p in "RNBQKBNR"])
+
+
+def supported_placement(game, scores, evidence, placement):
+    move = placement.get("move", "")
+    if (not placement.get("id") or len(move) != 4
+            or any(move[i] not in "abcdefgh" or move[i+1] not in "12345678" for i in (0, 2))
+            or not visible(game, move) or any(candidate[:4] == move for candidate in game["legal"])):
+        return False
+    src, dst = index(move), index(move[2:])
+    piece = game["squares"][src]
+    if (not piece or evidence[src] >= 20 or evidence[dst] <= 80
+            or not agrees(scores[src], "", 0.075)):
+        return False
+    row = scores[dst]
+    changes = game.get("appearance", ())
+    victim = game["squares"][dst]
+    if victim:
+        if (victim[0] == piece[0] or len(changes) != 64 or changes[src] < 7 or changes[dst] < 15
+                or evidence[src] >= 10 or evidence[dst] <= 90):
+            return False
+    if matches_colour(row, piece):
+        return True
+    if (len(changes) != 64 or max(changes[src], changes[dst]) < 12 or min(changes[src], changes[dst]) < 7
+            or evidence[src] >= 10 or evidence[dst] <= 90):
+        return False
+    colour = max((v for k, v in row.items() if k.startswith(piece[0])), default=-1)
+    other = max((v for k, v in row.items() if k and not k.startswith(piece[0])), default=-1)
+    contrast = game.get("contrastPieces", {}).get(dst)
+    return (colour >= 0.60 and colour > row[""] + 0.035
+            and (colour > other + 0.025 or contrast == piece[0] and colour >= other - 0.08))
+
+
+def verified_placement(game, scores, evidence):
+    if len(evidence) != 64:
+        return
+    matches = [p for p in game.get("placements", ()) if supported_placement(game, scores, evidence, p)]
+    if len(matches) == 1:
+        return matches[0]
 
 
 def recover(game, scores, texture, baseline, labels, evidence=()):
@@ -312,8 +350,16 @@ def recover(game, scores, texture, baseline, labels, evidence=()):
             choices.append(move)
     if len(choices) == 1:
         return choices[0]
-    if choices or not game.get("alternatives"):
+    if choices:
         return
+    if game.get("alternatives"):
+        correction = replacement(game, scores)
+        if correction:
+            return correction
+    return verified_placement(game, scores, evidence)
+
+
+def replacement(game, scores):
     old = game["recent"][-1]
     if not visible(game, old):
         return
@@ -346,139 +392,205 @@ class Recovery:
         if len(self.frames) >= (4 if choice == "start" else 3):
             answer = dict(type="reviewPosition", revision=game["revision"], seq=seq, frames=self.frames)
             self.frames = []
+            if isinstance(choice, dict):
+                return dict(answer, type="reviewWarning", placement=choice)
             if choice.startswith("replace/"):
                 return dict(answer, replace=True, move=choice.split("/")[1])
             return dict(answer, start=True) if choice == "start" else dict(answer, move=choice)
 
 
-async def run(model, learn_current):
-    from PIL import Image
+def current(command, frame):
+    game = frame.get("recognition") or {}
+    return (command["revision"] == game.get("revision")
+            and command.get("proposal") == game.get("proposal")
+            and ("placement" not in command or command["placement"] in game.get("placements", ()))
+            and game.get("reviewEnabled") and not frame.get("paused")
+            and not frame.get("gridHeld") and 0 <= frame["seq"] - command["seq"] < 1200)
 
+
+async def tracking(ws):
+    async for message in ws:
+        if message.type == aiohttp.WSMsgType.TEXT:
+            state = message.json()
+            if state.get("phase") == "live" and state["report"]["mode"] == "track":
+                return state
+    raise ConnectionError("Dashboard disconnected")
+
+
+async def run(model, learn_current):
+    while True:
+        try:
+            async with aiohttp.ClientSession(headers={"Origin": ORIGIN}, timeout=aiohttp.ClientTimeout(
+                total=None, sock_connect=3
+            )) as client, client.ws_connect(ORIGIN + "/live", origin=ORIGIN, heartbeat=5) as ws:
+                state = await tracking(ws)
+                learn, learn_current = learn_current, False
+                await review_session(model, learn, client, ws, state)
+        except (aiohttp.ClientError, ConnectionError, TimeoutError) as error:
+            print("Dashboard unavailable", type(error).__name__, flush=True)
+        await asyncio.sleep(0.35)
+
+
+async def review_session(model, learn_current, client, ws, state):
     queue = asyncio.Queue(maxsize=1)
     votes = Votes()
     recovery = Recovery()
-    async with aiohttp.ClientSession(headers={"Origin": ORIGIN}) as client, client.ws_connect(
-        ORIGIN + "/live", origin=ORIGIN
-    ) as ws:
-        state = await ws.receive_json()
-        if state["phase"] != "live" or state["report"]["mode"] != "track":
-            raise ValueError("Pair a tracking camera first")
-        sid = state["sid"]
-        audit = None
-        overlay = Overlay(model, sid)
-        await overlay.open()
+    sid = state["sid"]
+    print("Tracking camera connected", flush=True)
+    audit = None
+    overlay = Overlay(model, sid)
+    await overlay.open()
 
-        async def send(command):
-            if state.get("pending") or state.get("sid") != sid:
-                return False
-            try:
-                async with client.post(ORIGIN + "/api/command", json=dict(command, sid=sid),
-                                       timeout=aiohttp.ClientTimeout(total=1.2)) as response:
-                    return response.status == 200
-            except (TimeoutError, aiohttp.ClientError):
-                return False
-
-        outgoing = asyncio.Queue(maxsize=1)
-
-        async def submit():
-            while True:
-                command = await outgoing.get()
-                if await send(command):
-                    print(command["type"], command.get("move", "start" if command.get("start") else "inconclusive"),
-                          flush=True)
-
-        async def listen():
-            nonlocal state
-            renew = 0
-            async for message in ws:
-                if message.type == aiohttp.WSMsgType.TEXT:
-                    state = message.json()
-                    if state.get("phase") == "retry":
-                        continue
-                    if state.get("sid") != sid or state.get("phase") != "live":
-                        return
-                    report = state["report"]
-                    if report["mode"] != "track":
-                        renew = 0
-                        continue
-                    position = (report.get("latest") or {}).get("recognition") or {}
-                    if not model.references and not learn_current and not (
-                        position.get("start") and position.get("ply") == 0
-                    ):
-                        continue
-                    if time.monotonic() >= renew and await send(dict(type="reviewBoard", enabled=True, audit=audit)):
-                        renew = time.monotonic() + 14
-                elif message.type == aiohttp.WSMsgType.BINARY:
-                    frame = json.loads(message.data.split(b"\n", 1)[0])
-                    if frame.get("reviewCrop") and frame.get("recognition"):
-                        if queue.full():
-                            queue.get_nowait()
-                        queue.put_nowait(frame)
-
-        async def process():
-            nonlocal audit, votes, recovery
-            calibration = None
-            limit = len(model.references) + 3 if learn_current else 3
-            previous = None
-            printed = 0
-            while True:
-                frame = await queue.get()
-                game = dict(frame["recognition"], obscured=frame.get("obscured", []))
-                if frame.get("reviewReason") == "reacquired":
-                    votes, recovery = Votes(), Recovery()
-                    print("board reacquired", frame["seq"], flush=True)
-                if frame.get("paused") or frame.get("gridHeld"):
-                    continue
-                image = Image.open(io.BytesIO(base64.b64decode(frame["reviewCrop"])))
-                if image.size != (400, 400):
-                    continue
-                start = time.monotonic()
-                if len(model.references) < limit and (learn_current or game["start"] and not game["ply"]):
-                    if calibration is None:
-                        calibration = game["revision"]
-                    if (game["revision"] == calibration and not game.get("proposal")
-                            and not game.get("illegal") and not game.get("options")):
-                        await asyncio.to_thread(model.learn, image, game["squares"], game["obscured"])
-                        print("reference", len(model.references), round((time.monotonic()-start)*1000), "ms")
-                        continue
-                if not model.references:
-                    continue
-                explain = overlay.ready
-                scores, capture = await asyncio.to_thread(model.classify, image, explain)
-                elapsed = round((time.monotonic() - start) * 1000)
-                differences = {square(i): best(row) or "-" for i, row in enumerate(scores)
-                               if i not in game["obscured"] and best(row) != game["squares"][i]}
-                if previous != game["revision"] or start - printed > (1 if game.get("proposal") else 5):
-                    print(frame["seq"], round((time.monotonic()-start)*1000), "ms", game["recent"],
-                          game["status"], game.get("options"), "disagreement", differences, flush=True)
-                    previous, printed = game["revision"], start
-                audit = frame["seq"]
-                physical = model.texture(image), model.textures[0], model.labels[:64]
-                evidence = frame.get("evidence", ()) if frame.get("sampleAgeMs", 999) < 400 else ()
-                game["appearance"] = frame.get("appearance", ())
-                game["contrastPieces"] = contrast_pieces(image, physical[0])
-                result = votes.update(game, scores, audit, physical, evidence)
-                choice = recover(game, scores, *physical, evidence)
-                position = recovery.update(game, choice, frame["seq"])
-                if position or result:
-                    if outgoing.full():
-                        outgoing.get_nowait()
-                    outgoing.put_nowait(position or result)
-                if frame.get("fused"):
-                    print("fused", frame["baseSeq"], audit, elapsed, "ms",
-                          {square(i): best(scores[i]) or "-" for i in frame["fused"]}, flush=True)
-                overlay.schedule(frame, capture, elapsed)
-
-        tasks = [asyncio.create_task(task()) for task in (listen, process, submit)]
+    async def send(command):
+        if state.get("phase") != "live" or state.get("pending") or state.get("sid") != sid:
+            return False
         try:
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await overlay.close()
+            async with client.post(ORIGIN + "/api/command", json=dict(command, sid=sid),
+                                   timeout=aiohttp.ClientTimeout(total=1.2)) as response:
+                return response.status == 200
+        except (TimeoutError, aiohttp.ClientError):
+            return False
+
+    outgoing = asyncio.Queue(maxsize=1)
+    latest = {}
+    renew = 0
+    last_request = -float("inf")
+
+    async def submit():
+        nonlocal renew, last_request
+        sent = None
+        sent_at = -float("inf")
+        while True:
+            command = await outgoing.get()
+            if command["type"] == "reviewBoard":
+                last_request = time.monotonic()
+                renew = last_request + 1
+                if await send(command):
+                    renew = last_request + 14
+                continue
+            key = (command["revision"], command.get("proposal"), command.get("move"),
+                   command.get("start"), command.get("placement"))
+            retry = 0.4 if command.get("placement") else 1.2
+            if key == sent and time.monotonic() - sent_at < retry:
+                continue
+            deadline = time.monotonic() + 0.8
+            while outgoing.empty() and time.monotonic() < deadline and current(command, latest):
+                if await send(command):
+                    sent, sent_at = key, time.monotonic()
+                    detail = command.get("placement", {}).get("move") or command.get("move")
+                    print(command["type"], detail or ("start" if command.get("start") else "inconclusive"), flush=True)
+                    break
+                await asyncio.sleep(0.08)
+
+    async def listen():
+        nonlocal state, renew, latest
+        while True:
+            if state.get("phase") == "live":
+                if state["sid"] != sid or state["report"]["mode"] != "track":
+                    return
+                position = (state["report"].get("latest") or {}).get("recognition") or {}
+                ready = model.references or learn_current or position.get("start") and not position.get("ply")
+                if ready and not state.get("pending") and time.monotonic() >= renew and outgoing.empty():
+                    outgoing.put_nowait(dict(type="reviewBoard", enabled=True, audit=audit))
+            elif state.get("phase") != "retry":
+                return
+            message = await asyncio.wait_for(ws.receive(), timeout=6)
+            if message.type == aiohttp.WSMsgType.TEXT:
+                state = message.json()
+            elif message.type == aiohttp.WSMsgType.BINARY and state.get("phase") == "live":
+                frame = json.loads(message.data.split(b"\n", 1)[0])
+                latest = frame
+                game = frame.get("recognition") or {}
+                if game.get("reviewEnabled") is False and time.monotonic() - last_request >= 1.5:
+                    renew = 0
+                if frame.get("reviewCrop") and game:
+                    if queue.full():
+                        queue.get_nowait()
+                    queue.put_nowait(frame)
+            elif message.type != aiohttp.WSMsgType.BINARY:
+                return
+
+    async def infer(operation, *args):
+        task = asyncio.create_task(asyncio.to_thread(operation, *args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+
+    async def process():
+        nonlocal audit, votes, recovery
+        calibration = None
+        limit = len(model.references) + 3 if learn_current else 3
+        previous = None
+        printed = 0
+        intervals = []
+        while True:
+            frame = await queue.get()
+            game = dict(frame["recognition"], obscured=frame.get("obscured", []))
+            if frame.get("reviewReason") == "reacquired":
+                votes, recovery = Votes(), Recovery()
+                print("board reacquired", frame["seq"], flush=True)
+            if frame.get("paused") or frame.get("gridHeld"):
+                continue
+            from PIL import Image
+            image = Image.open(io.BytesIO(base64.b64decode(frame["reviewCrop"])))
+            if image.size != (400, 400):
+                continue
+            start = time.monotonic()
+            if len(model.references) < limit and (learn_current or game["start"] and not game["ply"]):
+                if calibration is None:
+                    calibration = game["revision"]
+                if (game["revision"] == calibration and not game.get("proposal")
+                        and not game.get("illegal") and not game.get("placements") and not game.get("options")):
+                    await infer(model.learn, image, game["squares"], game["obscured"])
+                    print("reference", len(model.references), round((time.monotonic()-start)*1000), "ms")
+                    continue
+            if not model.references:
+                continue
+            explain = overlay.ready
+            scores, capture = await infer(model.classify, image, explain)
+            elapsed = round((time.monotonic() - start) * 1000)
+            differences = {square(i): best(row) or "-" for i, row in enumerate(scores)
+                           if i not in game["obscured"] and best(row) != game["squares"][i]}
+            if previous != game["revision"] or start - printed > (1 if game.get("proposal") else 5):
+                print(frame["seq"], round((time.monotonic()-start)*1000), "ms", game["recent"],
+                      game["status"], game.get("options"), "disagreement", differences, flush=True)
+                previous, printed = game["revision"], start
+            if audit and frame["seq"] > audit:
+                intervals.append(frame["seq"] - audit)
+                if len(intervals) == 60:
+                    ordered = sorted(intervals)
+                    print("scan intervals ms", "median", ordered[30], "p95", ordered[56], "max", ordered[-1])
+                    intervals.clear()
+            audit = frame["seq"]
+            physical = model.texture(image), model.textures[0], model.labels[:64]
+            evidence = frame.get("evidence", ()) if frame.get("sampleAgeMs", 999) < 400 else ()
+            game["appearance"] = frame.get("appearance", ())
+            game["contrastPieces"] = contrast_pieces(image, physical[0])
+            result = votes.update(game, scores, audit, physical, evidence)
+            choice = recover(game, scores, *physical, evidence)
+            position = recovery.update(game, choice, frame["seq"])
+            if position or result:
+                if outgoing.full():
+                    outgoing.get_nowait()
+                outgoing.put_nowait(position or result)
+            if frame.get("fused"):
+                print("fused", frame["baseSeq"], audit, elapsed, "ms",
+                      {square(i): best(scores[i]) or "-" for i in frame["fused"]}, flush=True)
+            overlay.schedule(frame, capture, elapsed)
+
+    tasks = [asyncio.create_task(task()) for task in (listen, process, submit)]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await overlay.close()
+        if (state.get("report") or {}).get("mode") == "track":
             await send(dict(type="reviewBoard", enabled=False))
 
 

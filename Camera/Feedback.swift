@@ -61,7 +61,109 @@ struct BitrateAlert {
   }
 }
 
+struct BoardSpeech {
+  private var last: String?
+  private var lastSeen = -Double.infinity
+  private static let pieces: [Character: String] = [
+    "P": "pawn", "N": "knight", "B": "bishop", "R": "rook", "Q": "queen", "K": "king",
+  ]
+
+  private static func square(_ name: Substring) -> String? {
+    let files = ["ay", "bee", "see", "dee", "ee", "eff", "gee", "aitch"]
+    let ranks = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+    guard name.count == 2, let file = name.first?.asciiValue, (97...104).contains(file),
+      let rank = name.last?.wholeNumberValue, (1...8).contains(rank) else { return nil }
+    return files[Int(file) - 97] + " " + ranks[rank - 1]
+  }
+
+  private static func move(_ name: Substring) -> String? {
+    guard (4...5).contains(name.count), let from = square(name.prefix(2)),
+      let to = square(name.dropFirst(2).prefix(2)) else { return nil }
+    let path = from + " to " + to
+    if name.count == 5, let promotion = name.uppercased().last, let piece = pieces[promotion] {
+      return path + ", promoting to " + piece + "."
+    }
+    return path + "."
+  }
+
+  mutating func update(_ report: [String: Any], played: String? = nil, enabled: Bool, at now: Double) -> String? {
+    guard let warning = report["illegal"] as? String else {
+      if now - lastSeen > 1.2 || played != nil { last = nil }
+      guard enabled, let played else { return nil }
+      let moves = played.split(separator: " ").compactMap(Self.move)
+      return moves.isEmpty ? nil : moves.joined(separator: " ")
+    }
+    lastSeen = now
+    let key = (report["revision"] as? String ?? "") + warning
+    guard key != last, let name = report["returnTo"] as? String, let origin = Self.square(name[...]),
+      let code = report["returnPiece"] as? String, let kind = code.last, let piece = Self.pieces[kind],
+      let side = report["turn"] as? String else { return nil }
+    last = key
+    guard enabled else { return nil }
+    let reason = code.hasPrefix(side) ? "Illegal move." : "Wrong turn."
+    let turn = side == "w" ? "White to move." : "Black to move."
+    var instruction = reason + " Return the " + piece + " to " + origin + ". "
+    if let victim = report["restorePiece"] as? String, let kind = victim.last,
+      let captured = Self.pieces[kind], let name = report["restoreAt"] as? String,
+      let square = Self.square(name[...]) {
+      instruction += "Restore the captured " + captured + " on " + square + ". "
+    }
+    return instruction + turn
+  }
+}
+
+private final class Announcer: NSObject, AVSpeechSynthesizerDelegate {
+  private let speech = AVSpeechSynthesizer()
+  private var speakingWarning = false
+  var event: (String) -> Void = { _ in }
+
+  override init() {
+    super.init()
+    speech.delegate = self
+  }
+
+  func say(_ text: String, warning: Bool) {
+    if warning || speakingWarning { speech.stopSpeaking(at: .immediate) }
+    speakingWarning = warning
+    let phrase = AVSpeechUtterance(string: text)
+    phrase.voice = AVSpeechSynthesisVoice(language: "en-GB")
+    speech.speak(phrase)
+  }
+
+  func stop() {
+    speech.stopSpeaking(at: .immediate)
+    speakingWarning = false
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+    event("speech started · " + utterance.speechString)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+    event("speech finished · " + utterance.speechString)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+    event("speech cancelled · " + utterance.speechString)
+  }
+}
+
 final class MediaFeedback {
+  private var commentary = BoardSpeech()
+  private lazy var announcer = Announcer()
+  var speechEvent: (String) -> Void = { _ in }
+
+  func announce(_ report: [String: Any], played: String?, enabled: Bool, at now: Double) {
+    guard let text = commentary.update(report, played: played, enabled: enabled, at: now) else { return }
+    let warning = report["illegal"] != nil
+    let event = speechEvent
+    event("speech queued · " + text)
+    DispatchQueue.main.async {
+      self.announcer.event = event
+      self.announcer.say(text, warning: warning)
+    }
+  }
+
   private var drops = DropChirp()
   private let engine = AVAudioEngine()
   private let player = AVAudioPlayerNode()
@@ -159,6 +261,8 @@ final class MediaFeedback {
   }
 
   func stop() {
+    commentary = BoardSpeech()
+    DispatchQueue.main.async { self.announcer.stop() }
     guard active else { return }
     status.stop()
     player.stop()
