@@ -75,6 +75,45 @@ class ReviewTests(unittest.TestCase):
         self.assertFalse(reviewer.current(dict(command, revision="2"), frame))
         self.assertFalse(reviewer.current(dict(command, proposal="b"), frame))
 
+    def test_wrong_turn_after_reacquisition_requires_a_real_displacement(self):
+        placement = dict(id="one", move="e8a7")
+        game = dict(self.game, options=[], proposal=None, placement=placement, legal=[], turn="w")
+        src, dst = index("e8"), index("a7")
+        game["squares"][src] = "bK"
+        evidence = [50] * 64
+        evidence[src], evidence[dst] = 7, 92
+        self.scores[src] = {"": 0.4, "bK": 0.93}
+        self.assertIsNone(recover(game, self.scores, [], [], [], evidence))
+        self.scores[src] = {"": 0.95, "bK": 0.6}
+        self.assertIsNone(recover(game, self.scores, [], [], [], evidence))
+        self.scores[dst] = {"": 0.72, "bK": 0.75}
+        self.assertIsNone(recover(game, self.scores, [], [], [], evidence))
+        self.scores[dst] = {"": 0.6, "bK": 0.85}
+        self.assertIsNone(recover(game, self.scores, [], [], []))
+        self.assertIsNone(recover(dict(game, obscured=[src]), self.scores, [], [], [], evidence))
+        self.assertIsNone(recover(dict(game, obscured=[dst]), self.scores, [], [], [], evidence))
+        self.assertEqual(recover(game, self.scores, [], [], [], evidence), placement)
+        votes = Recovery()
+        for seq, choice in [(1, placement), (2, placement), (3, None), (4, placement),
+                            (5, dict(placement, id="old")), (6, placement), (6, placement), (7, placement)]:
+            self.assertIsNone(votes.update(game, choice, seq))
+        command = votes.update(game, placement, 8)
+        self.assertEqual(command["type"], "reviewWarning")
+        self.assertEqual(command["frames"], [6, 7, 8])
+        self.assertNotIn("move", command)
+        frame = dict(recognition=dict(game, reviewEnabled=True), seq=100)
+        self.assertTrue(reviewer.current(command, frame))
+        frame["recognition"]["placement"] = dict(placement, id="new")
+        self.assertFalse(reviewer.current(command, frame))
+
+    def test_legal_recovery_precedes_a_warning(self):
+        game = dict(self.game, proposal=None, options=[], placement=dict(id="one", move="e4d5"))
+        evidence = [1] * 64
+        evidence[index("d5")] = 99
+        self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
+        game["squares"][index("d5")] = "bP"
+        self.assertEqual(recover(game, self.scores, [], [], [], evidence), "e4d5")
+
     def test_requires_consensus_for_same_revision(self):
         votes = Votes()
         self.assertIsNone(votes.update(self.game, self.scores, 1))

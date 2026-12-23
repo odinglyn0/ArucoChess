@@ -1191,7 +1191,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
         self?.log("feed · " + name)
         return
       }
-      if ["reviewBoard", "reviewResult", "reviewPosition"].contains(command["type"] as? String ?? "") {
+      if ["reviewBoard", "reviewResult", "reviewPosition", "reviewWarning"].contains(command["type"] as? String ?? "") {
         let active = self?.board?.reviewEnabled
         try self?.board?.command(command)
         if active != self?.board?.reviewEnabled {
@@ -1359,6 +1359,7 @@ final class Camera: NSObject, ObservableObject, ARSessionDelegate {
       log(change)
     }
     if let report = meta["recognition"] as? [String: Any] {
+      audio.announce(report, enabled: config.sound != false, at: frame.timestamp)
       if let move = meta["played"] as? String {
         log((meta["verified"] as? Bool == true ? "vision verified " : "confirmed ") + move)
         try? audio.play(.beep)

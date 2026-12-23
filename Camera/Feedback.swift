@@ -61,7 +61,41 @@ struct BitrateAlert {
   }
 }
 
+struct WarningSpeech {
+  private var last: String?
+  private var lastSeen = -Double.infinity
+
+  mutating func update(_ report: [String: Any], enabled: Bool, at now: Double) -> String? {
+    guard let warning = report["illegal"] as? String else {
+      if now - lastSeen > 1.2 { last = nil }
+      return nil
+    }
+    lastSeen = now
+    let key = (report["revision"] as? String ?? "") + warning
+    guard key != last else { return nil }
+    last = key
+    guard enabled else { return nil }
+    if warning.hasPrefix("Wrong turn") {
+      return report["turn"] as? String == "w" ? "Wrong turn. White to move." : "Wrong turn. Black to move."
+    }
+    return "Illegal move."
+  }
+}
+
 final class MediaFeedback {
+  private var warnings = WarningSpeech()
+  private lazy var speech = AVSpeechSynthesizer()
+
+  func announce(_ report: [String: Any], enabled: Bool, at now: Double) {
+    guard let text = warnings.update(report, enabled: enabled, at: now) else { return }
+    DispatchQueue.main.async {
+      self.speech.stopSpeaking(at: .immediate)
+      let phrase = AVSpeechUtterance(string: text)
+      phrase.voice = AVSpeechSynthesisVoice(language: "en-GB")
+      self.speech.speak(phrase)
+    }
+  }
+
   private var drops = DropChirp()
   private let engine = AVAudioEngine()
   private let player = AVAudioPlayerNode()
@@ -159,6 +193,8 @@ final class MediaFeedback {
   }
 
   func stop() {
+    warnings = WarningSpeech()
+    DispatchQueue.main.async { self.speech.stopSpeaking(at: .immediate) }
     guard active else { return }
     status.stop()
     player.stop()

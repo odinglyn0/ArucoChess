@@ -280,6 +280,21 @@ START = ([f"b{p}" for p in "RNBQKBNR"] + ["bP"] * 8 + [""] * 32
          + ["wP"] * 8 + [f"w{p}" for p in "RNBQKBNR"])
 
 
+def verified_placement(game, scores, evidence):
+    placement = game.get("placement")
+    if not placement or not placement.get("id") or len(evidence) != 64:
+        return
+    move = placement.get("move", "")
+    if (len(move) != 4 or any(move[i] not in "abcdefgh" or move[i+1] not in "12345678" for i in (0, 2))
+            or not visible(game, move) or any(candidate[:4] == move for candidate in game["legal"])):
+        return
+    src, dst = index(move), index(move[2:])
+    piece = game["squares"][src]
+    if (piece and not game["squares"][dst] and evidence[src] < 20 and evidence[dst] > 80
+            and agrees(scores[src], "", 0.075) and matches_colour(scores[dst], piece)):
+        return placement
+
+
 def recover(game, scores, texture, baseline, labels, evidence=()):
     if game.get("options") or game.get("proposal") or game.get("review"):
         return
@@ -312,8 +327,16 @@ def recover(game, scores, texture, baseline, labels, evidence=()):
             choices.append(move)
     if len(choices) == 1:
         return choices[0]
-    if choices or not game.get("alternatives"):
+    if choices:
         return
+    if game.get("alternatives"):
+        correction = replacement(game, scores)
+        if correction:
+            return correction
+    return verified_placement(game, scores, evidence)
+
+
+def replacement(game, scores):
     old = game["recent"][-1]
     if not visible(game, old):
         return
@@ -346,6 +369,8 @@ class Recovery:
         if len(self.frames) >= (4 if choice == "start" else 3):
             answer = dict(type="reviewPosition", revision=game["revision"], seq=seq, frames=self.frames)
             self.frames = []
+            if isinstance(choice, dict):
+                return dict(answer, type="reviewWarning", placement=choice)
             if choice.startswith("replace/"):
                 return dict(answer, replace=True, move=choice.split("/")[1])
             return dict(answer, start=True) if choice == "start" else dict(answer, move=choice)
@@ -355,8 +380,9 @@ def current(command, frame):
     game = frame.get("recognition") or {}
     return (command["revision"] == game.get("revision")
             and command.get("proposal") == game.get("proposal")
+            and ("placement" not in command or command["placement"] == game.get("placement"))
             and game.get("reviewEnabled") and not frame.get("paused")
-            and not frame.get("gridHeld") and frame["seq"] - command["seq"] < 1200)
+            and not frame.get("gridHeld") and 0 <= frame["seq"] - command["seq"] < 1200)
 
 
 async def tracking(ws):
@@ -419,15 +445,16 @@ async def review_session(model, learn_current, client, ws, state):
                 if await send(command):
                     renew = last_request + 14
                 continue
-            key = (command["revision"], command.get("proposal"), command.get("move"), command.get("start"))
+            key = (command["revision"], command.get("proposal"), command.get("move"),
+                   command.get("start"), command.get("placement"))
             if key == sent and time.monotonic() - sent_at < 1.2:
                 continue
             deadline = time.monotonic() + 0.8
             while outgoing.empty() and time.monotonic() < deadline and current(command, latest):
                 if await send(command):
                     sent, sent_at = key, time.monotonic()
-                    print(command["type"], command.get("move", "start" if command.get("start") else "inconclusive"),
-                          flush=True)
+                    detail = command.get("placement", {}).get("move") or command.get("move")
+                    print(command["type"], detail or ("start" if command.get("start") else "inconclusive"), flush=True)
                     break
                 await asyncio.sleep(0.08)
 
@@ -490,7 +517,7 @@ async def review_session(model, learn_current, client, ws, state):
                 if calibration is None:
                     calibration = game["revision"]
                 if (game["revision"] == calibration and not game.get("proposal")
-                        and not game.get("illegal") and not game.get("options")):
+                        and not game.get("illegal") and not game.get("placement") and not game.get("options")):
                     await infer(model.learn, image, game["squares"], game["obscured"])
                     print("reference", len(model.references), round((time.monotonic()-start)*1000), "ms")
                     continue

@@ -282,13 +282,49 @@ final class MoveTrackingTests: XCTestCase {
       for _ in 0..<3 { XCTAssertNil(camera.read()) }
       XCTAssertNil(camera.game.report["illegal"])
       for _ in 0..<8 { XCTAssertNil(camera.read()) }
+      XCTAssertNil(camera.game.report["illegal"])
+      XCTAssertNil(camera.game.report["placement"])
+      camera.reviewer = true
+      for _ in 0..<10 { XCTAssertNil(camera.read()) }
+      let request = try XCTUnwrap(camera.game.report["placement"] as? [String: String])
+      XCTAssertNil(camera.game.report["illegal"])
+      XCTAssertFalse((camera.game.report["status"] as? String ?? "").contains(warning))
+      let now = camera.now
+      let seq = Int(now * 1000)
+      let frames = [seq - 400, seq - 200, seq]
+      XCTAssertThrowsError(try camera.game.confirmPlacement(request, frames: [seq, seq, seq], at: now))
+      XCTAssertThrowsError(try camera.game.confirmPlacement(request, frames: frames, at: now + 1))
+      try camera.game.confirmPlacement(request, frames: frames, at: now)
+      XCTAssertThrowsError(try camera.game.confirmPlacement(request, frames: frames, at: now))
       XCTAssertEqual((camera.game.report["illegal"] as? String)?.hasPrefix(warning), true)
+      XCTAssertNil(camera.game.report["placement"])
       camera.p[from] = 0.99
       camera.p[to] = 0.01
       XCTAssertNil(camera.read())
       XCTAssertNil(camera.game.report["illegal"])
       XCTAssertTrue(camera.game.moves.isEmpty)
+      camera.p[from] = 0.01
+      camera.p[to] = 0.99
+      for _ in 0..<10 { XCTAssertNil(camera.read()) }
+      let later = camera.now
+      let newSeq = Int(later * 1000)
+      XCTAssertThrowsError(try camera.game.confirmPlacement(
+        request, frames: [newSeq - 400, newSeq - 200, newSeq], at: later))
+      XCTAssertNil(camera.game.report["illegal"])
     }
+  }
+
+  func testWarningSpeechFiresOnceAndRespectsMute() {
+    var speech = WarningSpeech()
+    let report = ["illegal": "Wrong turn · e7 → e5", "turn": "w"]
+    XCTAssertNil(speech.update(["status": "Checking position"], enabled: true, at: 0))
+    XCTAssertEqual(speech.update(report, enabled: true, at: 1), "Wrong turn. White to move.")
+    XCTAssertNil(speech.update(report, enabled: true, at: 4))
+    XCTAssertNil(speech.update([:], enabled: true, at: 4.1))
+    XCTAssertNil(speech.update(report, enabled: true, at: 4.3))
+    XCTAssertNil(speech.update([:], enabled: true, at: 6))
+    XCTAssertEqual(speech.update(report, enabled: true, at: 7), "Wrong turn. White to move.")
+    XCTAssertNil(speech.update(["illegal": "Illegal move"], enabled: false, at: 8))
   }
 
   func testGlareDoesNotSuppressUnrelatedStartEvidence() throws {
