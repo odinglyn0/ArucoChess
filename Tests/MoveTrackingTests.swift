@@ -283,10 +283,10 @@ final class MoveTrackingTests: XCTestCase {
       XCTAssertNil(camera.game.report["illegal"])
       for _ in 0..<8 { XCTAssertNil(camera.read()) }
       XCTAssertNil(camera.game.report["illegal"])
-      XCTAssertNil(camera.game.report["placement"])
+      XCTAssertNil(camera.game.report["placements"])
       camera.reviewer = true
       for _ in 0..<10 { XCTAssertNil(camera.read()) }
-      let request = try XCTUnwrap(camera.game.report["placement"] as? [String: String])
+      let request = try XCTUnwrap((camera.game.report["placements"] as? [[String: String]])?.first)
       XCTAssertNil(camera.game.report["illegal"])
       XCTAssertFalse((camera.game.report["status"] as? String ?? "").contains(warning))
       let now = camera.now
@@ -297,7 +297,7 @@ final class MoveTrackingTests: XCTestCase {
       try camera.game.confirmPlacement(request, frames: frames, at: now)
       XCTAssertThrowsError(try camera.game.confirmPlacement(request, frames: frames, at: now))
       XCTAssertEqual((camera.game.report["illegal"] as? String)?.hasPrefix(warning), true)
-      XCTAssertNil(camera.game.report["placement"])
+      XCTAssertNil(camera.game.report["placements"])
       camera.p[from] = 0.99
       camera.p[to] = 0.01
       XCTAssertNil(camera.read())
@@ -323,13 +323,18 @@ final class MoveTrackingTests: XCTestCase {
     camera.patterns[42] = Data(repeating: 125, count: 36)
     for _ in 0..<14 { XCTAssertNil(camera.read(after: 0.16)) }
     XCTAssertNil(camera.game.report["resolve"])
-    XCTAssertNil(camera.game.report["placement"])
+    XCTAssertNil(camera.game.report["placements"])
     camera.p[55] = 0.03
     camera.p[37] = 0.97
     for i in [55, 37] { camera.patterns[i] = Data(repeating: 170, count: 36) }
     for _ in 0..<6 { XCTAssertNil(camera.read(after: 0.16)) }
-    let request = try XCTUnwrap(camera.game.report["placement"] as? [String: String])
-    XCTAssertEqual(request["move"], "h2f4")
+    let candidates = try XCTUnwrap(camera.game.report["placements"] as? [[String: String]])
+    let request = try XCTUnwrap(candidates.first(where: { $0["move"] == "h2f4" }))
+    camera.p[8] = 0.94
+    camera.patterns[8] = Data(repeating: 150, count: 36)
+    XCTAssertNil(camera.read())
+    let later = try XCTUnwrap(camera.game.report["placements"] as? [[String: String]])
+    XCTAssertTrue(later.contains(request))
     XCTAssertNil(camera.game.report["illegal"])
   }
 

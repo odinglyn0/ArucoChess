@@ -151,7 +151,7 @@ struct Game {
     var count = 0
     var verified = false
   }
-  private var placement: Placement?
+  private var placements = [String: Placement]()
   private var proposal = ""
   private var reviewing = false
   private var needsReview = false
@@ -168,14 +168,14 @@ struct Game {
     starting && !moves.isEmpty && position.squares.map(\.isEmpty) != Position().squares.map(\.isEmpty)
   }
   private var illegal: String? {
-    guard let placement, placement.verified else { return nil }
+    guard let placement = placements.values.first(where: { $0.verified }) else { return nil }
     let move = placement.move
     let reason = position.squares[move.from].hasPrefix(position.side) ? "Illegal move" : "Wrong turn"
     return reason + " · " + Move.name(move.from) + " → " + Move.name(move.to)
   }
 
   var checkingPlacement: Bool {
-    reviewing && pending.isEmpty && placement?.verified == false
+    reviewing && pending.isEmpty && !placements.isEmpty && illegal == nil
   }
   private var key: String {
     let passing = legal.contains { $0.removed != nil } ? position.passing : nil
@@ -269,7 +269,7 @@ struct Game {
     startCount = 0
     starting = false
     verifiedStart = -.infinity
-    placement = nil
+    placements.removeAll()
   }
 
   private mutating func clearCandidate() {
@@ -312,8 +312,8 @@ struct Game {
     }
     if let outcome { result["outcome"] = outcome }
     if let illegal { result["illegal"] = illegal }
-    if checkingPlacement, let placement {
-      result["placement"] = ["id": placement.id, "move": placement.move.notation]
+    if checkingPlacement {
+      result["placements"] = placements.values.map { ["id": $0.id, "move": $0.move.notation] }
       if result["resolve"] == nil { result["status"] = "Checking position" }
     }
     if request {
@@ -421,33 +421,36 @@ struct Game {
   }
 
   mutating func clearPlacement() {
-    placement = nil
+    placements.removeAll()
   }
 
   private mutating func checkPlacement(_ changed: [Int], at now: Double) {
-    guard reviewing, changed.count == 2,
-      let from = changed.first(where: { !position.squares[$0].isEmpty }),
-      let to = changed.first(where: { position.squares[$0].isEmpty }),
-      !legal.contains(where: { $0.from == from && $0.to == to })
-    else {
+    guard reviewing, (2...5).contains(changed.count) else {
       clearPlacement()
       return
     }
-    if placement?.move.from != from || placement?.move.to != to {
-      placement = Placement(move: Move(from: from, to: to), since: now)
+    var next = [String: Placement]()
+    for from in changed where !position.squares[from].isEmpty {
+      for to in changed where position.squares[to].isEmpty {
+        guard !legal.contains(where: { $0.from == from && $0.to == to }) else { continue }
+        let move = Move(from: from, to: to)
+        var candidate = placements[move.notation] ?? Placement(move: move, since: now)
+        candidate.count += 1
+        next[move.notation] = candidate
+      }
     }
-    placement?.count += 1
+    placements = next
   }
 
   mutating func confirmPlacement(_ request: [String: String], frames: [Int], at now: Double) throws {
-    guard checkingPlacement, let candidate = placement, outcome == nil,
-      request["id"] == candidate.id, request["move"] == candidate.move.notation,
+    guard checkingPlacement, let move = request["move"], let candidate = placements[move],
+      outcome == nil, request["id"] == candidate.id,
       candidate.count >= 4, last - candidate.since >= 0.55, now >= last, now - last < 0.6,
       frames.count == 3, frames[0] < frames[1], frames[1] < frames[2],
       frames[0] >= Int(candidate.since * 1000), now - Double(frames[0]) / 1000 < 2.5,
       Double(frames[2]) / 1000 <= now, now - Double(frames[2]) / 1000 < 1.8
     else { throw BoardError.stale }
-    placement?.verified = true
+    placements[move]?.verified = true
   }
 
   private static func difference(_ a: Data, _ b: Data, shift: Double = 0) -> Double {
@@ -592,9 +595,7 @@ struct Game {
       let flipped = board[i].isEmpty ? p[i] > 0.8 : p[i] < 0.2
       return flipped && (patterns[i].isEmpty || differences[i] > 0.065)
     }
-    let visible = disturbed.filter { !obscured.contains($0) }
-    let displacement = visible.count > 2 ? visible.filter { appearance[$0] >= 12 } : visible
-    checkPlacement(displacement, at: now)
+    checkPlacement(disturbed.filter { !obscured.contains($0) }, at: now)
     var capture = false
     var candidates = legal.filter { move in
       let involved = move.squares

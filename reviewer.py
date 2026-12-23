@@ -280,19 +280,37 @@ START = ([f"b{p}" for p in "RNBQKBNR"] + ["bP"] * 8 + [""] * 32
          + ["wP"] * 8 + [f"w{p}" for p in "RNBQKBNR"])
 
 
-def verified_placement(game, scores, evidence):
-    placement = game.get("placement")
-    if not placement or not placement.get("id") or len(evidence) != 64:
-        return
+def supported_placement(game, scores, evidence, placement):
     move = placement.get("move", "")
-    if (len(move) != 4 or any(move[i] not in "abcdefgh" or move[i+1] not in "12345678" for i in (0, 2))
+    if (not placement.get("id") or len(move) != 4
+            or any(move[i] not in "abcdefgh" or move[i+1] not in "12345678" for i in (0, 2))
             or not visible(game, move) or any(candidate[:4] == move for candidate in game["legal"])):
-        return
+        return False
     src, dst = index(move), index(move[2:])
     piece = game["squares"][src]
-    if (piece and not game["squares"][dst] and evidence[src] < 20 and evidence[dst] > 80
-            and agrees(scores[src], "", 0.075) and matches_colour(scores[dst], piece)):
-        return placement
+    if (not piece or game["squares"][dst] or evidence[src] >= 20 or evidence[dst] <= 80
+            or not agrees(scores[src], "", 0.075)):
+        return False
+    row = scores[dst]
+    if matches_colour(row, piece):
+        return True
+    changes = game.get("appearance", ())
+    if (len(changes) != 64 or min(changes[src], changes[dst]) < 12
+            or evidence[src] >= 10 or evidence[dst] <= 90):
+        return False
+    colour = max((v for k, v in row.items() if k.startswith(piece[0])), default=-1)
+    other = max((v for k, v in row.items() if k and not k.startswith(piece[0])), default=-1)
+    contrast = game.get("contrastPieces", {}).get(dst)
+    return (colour >= 0.60 and colour > row[""] + 0.06
+            and (colour > other + 0.06 or contrast == piece[0] and colour >= other - 0.04))
+
+
+def verified_placement(game, scores, evidence):
+    if len(evidence) != 64:
+        return
+    matches = [p for p in game.get("placements", ()) if supported_placement(game, scores, evidence, p)]
+    if len(matches) == 1:
+        return matches[0]
 
 
 def recover(game, scores, texture, baseline, labels, evidence=()):
@@ -380,7 +398,7 @@ def current(command, frame):
     game = frame.get("recognition") or {}
     return (command["revision"] == game.get("revision")
             and command.get("proposal") == game.get("proposal")
-            and ("placement" not in command or command["placement"] == game.get("placement"))
+            and ("placement" not in command or command["placement"] in game.get("placements", ()))
             and game.get("reviewEnabled") and not frame.get("paused")
             and not frame.get("gridHeld") and 0 <= frame["seq"] - command["seq"] < 1200)
 
@@ -517,7 +535,7 @@ async def review_session(model, learn_current, client, ws, state):
                 if calibration is None:
                     calibration = game["revision"]
                 if (game["revision"] == calibration and not game.get("proposal")
-                        and not game.get("illegal") and not game.get("placement") and not game.get("options")):
+                        and not game.get("illegal") and not game.get("placements") and not game.get("options")):
                     await infer(model.learn, image, game["squares"], game["obscured"])
                     print("reference", len(model.references), round((time.monotonic()-start)*1000), "ms")
                     continue

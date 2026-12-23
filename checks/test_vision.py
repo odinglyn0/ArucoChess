@@ -77,7 +77,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_wrong_turn_after_reacquisition_requires_a_real_displacement(self):
         placement = dict(id="one", move="e8a7")
-        game = dict(self.game, options=[], proposal=None, placement=placement, legal=[], turn="w")
+        game = dict(self.game, options=[], proposal=None, placements=[placement], legal=[], turn="w")
         src, dst = index("e8"), index("a7")
         game["squares"][src] = "bK"
         evidence = [50] * 64
@@ -103,11 +103,31 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("move", command)
         frame = dict(recognition=dict(game, reviewEnabled=True), seq=100)
         self.assertTrue(reviewer.current(command, frame))
-        frame["recognition"]["placement"] = dict(placement, id="new")
+        frame["recognition"]["placements"] = [dict(placement, id="new")]
         self.assertFalse(reviewer.current(command, frame))
 
+    def test_glare_does_not_cancel_unique_arrival_with_uncertain_type(self):
+        for move, piece, lookalike in [("h2f4", "wP", "wQ"), ("h7h5", "bP", "bN")]:
+            src, dst = index(move), index(move[2:])
+            placement = dict(id="one", move=move)
+            glare = dict(id="two", move=move[:2]+"a7")
+            game = dict(self.game, options=[], proposal=None, placements=[placement, glare], appearance=[0]*64)
+            game["squares"][src] = piece
+            evidence = [50]*64
+            evidence[src], evidence[dst], evidence[index("a7")] = 3, 97, 93
+            game["appearance"][src], game["appearance"][dst], game["appearance"][index("a7")] = 15, 18, 19
+            self.scores[src] = {"": 0.88, piece: 0.60}
+            self.scores[dst] = {"": 0.48, piece: 0.60, lookalike: 0.75}
+            self.scores[index("a7")] = {"": 0.97, piece: 0.40}
+            self.assertEqual(reviewer.verified_placement(game, self.scores, evidence), placement)
+            self.scores[index("a7")] = self.scores[dst]
+            self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
+            game["placements"] = [placement]
+            self.scores[dst]["bB" if piece == "wP" else "wB"] = 0.88
+            self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
+
     def test_legal_recovery_precedes_a_warning(self):
-        game = dict(self.game, proposal=None, options=[], placement=dict(id="one", move="e4d5"))
+        game = dict(self.game, proposal=None, options=[], placements=[dict(id="one", move="e4d5")])
         evidence = [1] * 64
         evidence[index("d5")] = 99
         self.assertIsNone(reviewer.verified_placement(game, self.scores, evidence))
